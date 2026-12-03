@@ -1,0 +1,24 @@
+{
+  "name": "MailChat - Private Messenger",
+  "short_name": "MailChat",
+  "description": "Private messaging where users login with Email ID, search strictly by Name, and never expose their Email ID to other users.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#008069",
+  "theme_color": "#008069",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
