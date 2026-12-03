@@ -1,49 +1,51 @@
-let token = localStorage.getItem('mailchat_token');
-let currentUser = JSON.parse(localStorage.getItem('mailchat_user') || 'null');
-let activeRoomId = null;
-let activeContactProfile = null;
-let selectedGroupMembers = new Map();
-let storyAllowedUsers = new Map();
-let activeTagUser = null;
-let currentTheme = {};
-let activeStories = [];
-let viewingStoryId = null;
-let socket = null;
-let pendingAvatarUrl = null;
-let activeSidebarTab = 'chats';
-let allRegisteredUsers = [];
-let onlineUserIdsSet = new Set();
-let typingTimeout = null;
+// ============================================================================
+// CLOAKBOX (MAILCHAT) — VERCEL REST POLLING FRONTEND (public/app.js)
+// ============================================================================
 
-// PWA App Installation Prompt State
-let deferredInstallPrompt = null;
-
+// Unregister any legacy service workers that might cache old versions
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.getRegistrations().then(regs => {
+    for (const reg of regs) reg.unregister();
   });
 }
 
+let token = localStorage.getItem('mailchat_token');
+let currentUser = JSON.parse(localStorage.getItem('mailchat_user') || 'null');
+
+let activeRoomId = null;
+let activeContact = null;
+let allUsersCache = [];
+let myRoomsCache = [];
+let storiesCache = [];
+let currentViewingStory = null;
+
+let selectedGroupMembers = [];
+let selectedStoryViewers = [];
+let taggedUser = null;
+
+let pollTimer = null;
+let presenceTimer = null;
+let lastMessageHash = '';
+let deferredInstallPrompt = null;
+
+// Voice recording state
+let mediaRecorder = null;
+let audioChunks = [];
+let voiceInterval = null;
+let voiceSeconds = 0;
+
+// --- PWA INSTALL PROMPT ---
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
   deferredInstallPrompt = e;
 });
 
-window.addEventListener('appinstalled', () => {
-  deferredInstallPrompt = null;
-  const authBtn = document.getElementById('auth-install-btn');
-  const sideBtn = document.getElementById('sidebar-install-btn');
-  if (authBtn) authBtn.textContent = '✅ Installed';
-  if (sideBtn) sideBtn.textContent = '✅';
-});
-
-async function triggerAppInstall() {
+function triggerAppInstall() {
   if (deferredInstallPrompt) {
     deferredInstallPrompt.prompt();
-    const choiceResult = await deferredInstallPrompt.userChoice;
-    if (choiceResult.outcome === 'accepted') {
+    deferredInstallPrompt.userChoice.finally(() => {
       deferredInstallPrompt = null;
-    }
+    });
   } else {
     document.getElementById('install-guide-modal').classList.remove('hidden');
   }
@@ -53,416 +55,792 @@ function closeInstallGuideModal() {
   document.getElementById('install-guide-modal').classList.add('hidden');
 }
 
-// Voice Recording State
-let mediaRecorder = null;
-let audioChunks = [];
-let voiceTimerInterval = null;
-let voiceSeconds = 0;
-
-function formatLastSeen(ts) {
-  if (!ts) return 'Offline';
-  const d = new Date(ts);
-  return `Last seen ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+// --- AUTHENTICATION TABS & HANDLERS ---
+function setAuthMsg(msg, isError = false) {
+  const el = document.getElementById('auth-msg');
+  if (!el) return;
+  el.textContent = msg;
+  el.style.color = isError ? '#dc2626' : '#008069';
 }
 
-function showPresenceToast(text) {
-  const toast = document.getElementById('presence-toast');
-  if (!toast) return;
-  toast.textContent = text;
-  toast.classList.remove('hidden');
-  clearTimeout(toast._hideTimer);
-  toast._hideTimer = setTimeout(() => {
-    toast.classList.add('hidden');
-  }, 3500);
-}
-
-function connectSocket() {
-  if (socket) socket.disconnect();
-  socket = io({ auth: { token } });
-
-  socket.on('online_users_sync', (ids) => {
-    onlineUserIdsSet = new Set(ids);
-    refreshAllPresenceUI();
-  });
-
-  socket.on('user_presence_changed', ({ userId, userName, isOnline, lastSeen, onlineUserIds }) => {
-    onlineUserIdsSet = new Set(onlineUserIds);
-
-    const userObj = allRegisteredUsers.find((u) => u.id === userId);
-    if (userObj) {
-      userObj.isOnline = isOnline;
-      if (lastSeen) userObj.last_seen = lastSeen;
-    }
-
-    if (userId !== currentUser.id) {
-      showPresenceToast(isOnline ? `🟢 ${userName} just logged in` : `⚪ ${userName} went offline`);
-    }
-
-    refreshAllPresenceUI();
-  });
-
-  socket.on('user_typing', ({ roomId, userId, userName, isTyping }) => {
-    if (roomId !== activeRoomId || userId === currentUser.id) return;
-    const bar = document.getElementById('typing-indicator');
-    if (isTyping) {
-      bar.textContent = `${userName} is typing...`;
-      bar.classList.remove('hidden');
-    } else {
-      bar.classList.add('hidden');
-    }
-  });
-
-  socket.on('theme_updated', (newSettings) => {
-    applyTheme(newSettings);
-  });
-
-  socket.on('refresh_rooms', () => {
-    if (token) loadRooms();
-  });
-
-  socket.on('refresh_users', () => {
-    if (token) loadAllPeople();
-  });
-
-  socket.on('refresh_stories', () => {
-    if (token) loadStories();
-  });
-
-  socket.on('receive_message', (msg) => {
-    if (msg.room_id === activeRoomId) {
-      document.getElementById('typing-indicator').classList.add('hidden');
-      renderMessage(msg);
-    }
-  });
-}
-
-function refreshAllPresenceUI() {
-  renderRightPresenceSidePanel();
-  renderAllUsersList(allRegisteredUsers);
-  loadRooms();
-
-  if (activeContactProfile) {
-    const isOnline = onlineUserIdsSet.has(activeContactProfile.id);
-    activeContactProfile.isOnline = isOnline;
-    const dot = document.getElementById('active-room-dot');
-    dot.classList.remove('hidden', 'online', 'offline');
-    dot.classList.add(isOnline ? 'online' : 'offline');
-
-    const sub = document.getElementById('active-room-subtitle');
-    sub.textContent = isOnline
-      ? '● Online now'
-      : formatLastSeen(activeContactProfile.last_seen);
-    sub.style.color = isOnline ? '#00a884' : '#667781';
-
-    const drawerBadge = document.getElementById('drawer-status-badge');
-    if (drawerBadge) {
-      drawerBadge.textContent = isOnline ? '● Online' : `○ ${formatLastSeen(activeContactProfile.last_seen)}`;
-      drawerBadge.style.background = isOnline ? '#e7fce3' : '#f0f2f5';
-      drawerBadge.style.color = isOnline ? '#008069' : '#667781';
-    }
-  }
-}
-
-function toggleRightPresencePanel() {
-  const panel = document.getElementById('right-presence-panel');
-  panel.classList.toggle('hidden');
-}
-
-function renderRightPresenceSidePanel() {
-  const onlineListEl = document.getElementById('online-now-list');
-  const offlineListEl = document.getElementById('offline-now-list');
-
-  const onlineUsers = allRegisteredUsers.filter((u) => onlineUserIdsSet.has(u.id));
-  const offlineUsers = allRegisteredUsers.filter((u) => !onlineUserIdsSet.has(u.id));
-
-  document.getElementById('online-panel-count').textContent = onlineUsers.length;
-  document.getElementById('header-online-count').textContent = onlineUsers.length;
-  document.getElementById('offline-panel-count').textContent = offlineUsers.length;
-
-  onlineListEl.innerHTML = '';
-  if (onlineUsers.length === 0) {
-    onlineListEl.innerHTML = '<div class="presence-empty">No other users logged in right now.</div>';
-  } else {
-    onlineUsers.forEach((u) => {
-      const card = document.createElement('div');
-      card.className = 'presence-user-card';
-      card.innerHTML = `
-        <div class="avatar-wrap">
-          <div class="avatar-circle sm">${renderAvatarHtml(u.name, u.avatar_url)}</div>
-          <span class="status-dot online"></span>
-        </div>
-        <div class="presence-info">
-          <div class="presence-name">${escapeHtml(u.name)}</div>
-          <div class="presence-email">${escapeHtml(u.about || 'Available')}</div>
-        </div>
-        <span class="presence-badge-live">ONLINE</span>
-      `;
-      card.onclick = () => startPrivateChat(u.id);
-      onlineListEl.appendChild(card);
-    });
-  }
-
-  offlineListEl.innerHTML = '';
-  if (offlineUsers.length === 0) {
-    offlineListEl.innerHTML = '<div class="presence-empty">Everyone is online!</div>';
-  } else {
-    offlineUsers.forEach((u) => {
-      const card = document.createElement('div');
-      card.className = 'presence-user-card';
-      card.innerHTML = `
-        <div class="avatar-wrap">
-          <div class="avatar-circle sm">${renderAvatarHtml(u.name, u.avatar_url)}</div>
-          <span class="status-dot offline"></span>
-        </div>
-        <div class="presence-info">
-          <div class="presence-name">${escapeHtml(u.name)}</div>
-          <div class="presence-email">${formatLastSeen(u.last_seen)}</div>
-        </div>
-      `;
-      card.onclick = () => startPrivateChat(u.id);
-      offlineListEl.appendChild(card);
-    });
-  }
-}
-
-// --- THEME ---
-async function loadTheme() {
-  const res = await fetch('/api/settings');
-  const settings = await res.json();
-  applyTheme(settings);
-}
-
-function applyTheme(settings) {
-  currentTheme = settings;
-  document.documentElement.style.setProperty('--primary-color', settings.primary_color);
-  document.documentElement.style.setProperty('--bg-color', settings.bg_color);
-  document.documentElement.style.setProperty('--sidebar-color', settings.sidebar_color);
-  document.title = settings.app_name;
-  document.getElementById('auth-app-title').textContent = settings.app_name;
-
-  const storiesSec = document.getElementById('stories-section');
-  if (storiesSec) {
-    if (settings.stories_enabled === 0) storiesSec.classList.add('hidden');
-    else storiesSec.classList.remove('hidden');
-  }
-}
-
-function renderAvatarHtml(name, avatarUrl) {
-  if (avatarUrl) {
-    return `<img src="${avatarUrl}" alt="${escapeHtml(name)}" />`;
-  }
-  return escapeHtml((name || '?')[0].toUpperCase());
-}
-
-// --- AUTH (EMAIL ID USED FOR LOGIN ONLY) ---
 function switchAuthTab(tab) {
-  ['login', 'register', 'forgot', 'reset'].forEach((id) => {
-    document.getElementById(`${id}-form`).classList.add('hidden');
+  setAuthMsg('');
+  ['login-form', 'register-form', 'forgot-form', 'reset-form'].forEach(id => {
+    document.getElementById(id).classList.add('hidden');
   });
-  ['login', 'register', 'forgot'].forEach((id) => {
-    document.getElementById(`tab-${id}`).classList.remove('active');
+  ['tab-login', 'tab-register', 'tab-forgot'].forEach(id => {
+    document.getElementById(id).classList.remove('active');
   });
 
-  document.getElementById(`${tab}-form`).classList.remove('hidden');
-  if (document.getElementById(`tab-${tab}`)) {
-    document.getElementById(`tab-${tab}`).classList.add('active');
-  }
-  document.getElementById('auth-msg').textContent = '';
-}
-
-async function handleRegister(e) {
-  e.preventDefault();
-  const name = document.getElementById('reg-name').value;
-  const email = document.getElementById('reg-email').value;
-  const password = document.getElementById('reg-password').value;
-
-  const res = await fetch('/api/register', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, email, password })
-  });
-  const data = await res.json();
-  const msgEl = document.getElementById('auth-msg');
-  if (!res.ok) {
-    msgEl.style.color = '#d93025';
-    msgEl.textContent = data.error;
-  } else {
-    msgEl.style.color = '#008069';
-    msgEl.textContent = data.message;
-    switchAuthTab('login');
+  if (tab === 'login') {
+    document.getElementById('login-form').classList.remove('hidden');
+    document.getElementById('tab-login').classList.add('active');
+  } else if (tab === 'register') {
+    document.getElementById('register-form').classList.remove('hidden');
+    document.getElementById('tab-register').classList.add('active');
+  } else if (tab === 'forgot') {
+    document.getElementById('forgot-form').classList.remove('hidden');
+    document.getElementById('tab-forgot').classList.add('active');
   }
 }
 
 async function handleLogin(e) {
   e.preventDefault();
-  const email = document.getElementById('login-email').value;
-  const password = document.getElementById('login-password').value;
-
-  const res = await fetch('/api/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password })
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    document.getElementById('auth-msg').style.color = '#d93025';
-    document.getElementById('auth-msg').textContent = data.error;
-    return;
+  setAuthMsg('Logging in...');
+  try {
+    const email = document.getElementById('login-email').value.trim();
+    const password = document.getElementById('login-password').value;
+    const res = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password })
+    });
+    const data = await res.json();
+    if (!res.ok) return setAuthMsg(data.error || 'Login failed.', true);
+    saveSession(data.token, data.user);
+  } catch (err) {
+    setAuthMsg('Network error connecting to server.', true);
   }
+}
 
-  token = data.token;
-  currentUser = data.user;
-  localStorage.setItem('mailchat_token', token);
-  localStorage.setItem('mailchat_user', JSON.stringify(currentUser));
-  enterApp();
+async function handleRegister(e) {
+  e.preventDefault();
+  setAuthMsg('Creating account...');
+  try {
+    const name = document.getElementById('reg-name').value.trim();
+    const email = document.getElementById('reg-email').value.trim();
+    const password = document.getElementById('reg-password').value;
+
+    const res = await fetch('/api/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, username: name, email, password })
+    });
+    const data = await res.json();
+    if (!res.ok) return setAuthMsg(data.error || 'Registration failed.', true);
+    saveSession(data.token, data.user);
+  } catch (err) {
+    setAuthMsg('Network error connecting to server.', true);
+  }
 }
 
 async function handleForgotPassword(e) {
   e.preventDefault();
-  const email = document.getElementById('forgot-email').value;
-  const msgEl = document.getElementById('auth-msg');
-  msgEl.style.color = '#54656f';
-  msgEl.textContent = 'Sending reset code...';
+  setAuthMsg('Sending reset code...');
+  try {
+    const email = document.getElementById('forgot-email').value.trim();
+    const res = await fetch('/api/forgot-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email })
+    });
+    const data = await res.json();
+    if (!res.ok) return setAuthMsg(data.error || 'Failed to send reset code.', true);
 
-  const res = await fetch('/api/forgot-password', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email })
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    msgEl.style.color = '#d93025';
-    msgEl.textContent = data.error;
-  } else {
-    msgEl.style.color = '#008069';
-    msgEl.textContent = data.message;
     document.getElementById('forgot-form').classList.add('hidden');
     document.getElementById('reset-form').classList.remove('hidden');
+    setAuthMsg(data.message || 'Reset code sent! Check your Inbox and Spam/Junk folder.');
+  } catch (err) {
+    setAuthMsg('Network error sending OTP.', true);
   }
 }
 
 async function handleResetPassword(e) {
   e.preventDefault();
-  const email = document.getElementById('forgot-email').value;
-  const code = document.getElementById('reset-code').value;
-  const newPassword = document.getElementById('reset-new-password').value;
+  setAuthMsg('Updating password...');
+  try {
+    const email = document.getElementById('forgot-email').value.trim();
+    const code = document.getElementById('reset-code').value.trim();
+    const newPassword = document.getElementById('reset-new-password').value;
 
-  const res = await fetch('/api/reset-password', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, code, newPassword })
-  });
-  const data = await res.json();
-  const msgEl = document.getElementById('auth-msg');
-  if (!res.ok) {
-    msgEl.style.color = '#d93025';
-    msgEl.textContent = data.error;
-  } else {
+    const res = await fetch('/api/reset-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, code, newPassword })
+    });
+    const data = await res.json();
+    if (!res.ok) return setAuthMsg(data.error || 'Failed to reset password.', true);
+
     switchAuthTab('login');
-    msgEl.style.color = '#008069';
-    msgEl.textContent = data.message;
+    setAuthMsg(data.message || 'Password updated! Please log in.');
+  } catch (err) {
+    setAuthMsg('Network error resetting password.', true);
   }
 }
 
+function saveSession(newToken, user) {
+  token = newToken;
+  currentUser = user;
+  localStorage.setItem('mailchat_token', token);
+  localStorage.setItem('mailchat_user', JSON.stringify(user));
+  initApp();
+}
+
 function logout() {
+  if (pollTimer) clearInterval(pollTimer);
+  if (presenceTimer) clearInterval(presenceTimer);
   localStorage.removeItem('mailchat_token');
   localStorage.removeItem('mailchat_user');
   location.reload();
 }
 
-function updateMyHeaderUI() {
-  document.getElementById('current-user-name').textContent = currentUser.name;
-  document.getElementById('my-avatar-circle').innerHTML = renderAvatarHtml(currentUser.name, currentUser.avatar_url);
-}
+// --- INITIALIZE WORKSPACE ---
+async function initApp() {
+  if (!token || !currentUser) return;
 
-async function enterApp() {
   document.getElementById('auth-screen').classList.add('hidden');
   document.getElementById('chat-screen').classList.remove('hidden');
-  updateMyHeaderUI();
+
+  const displayName = currentUser.username || currentUser.name || 'User';
+  document.getElementById('current-user-name').textContent = displayName;
+  renderAvatar(document.getElementById('my-avatar-circle'), displayName, currentUser.avatar_url);
 
   if (currentUser.role === 'admin') {
     document.getElementById('btn-admin').classList.remove('hidden');
   }
-  await loadAllPeople();
-  connectSocket();
-  loadRooms();
-  loadStories();
+
+  await Promise.all([loadRooms(), loadPeopleDirectory(), loadStories()]);
+
+  // Poll presence & rooms every 8 seconds on Vercel
+  if (presenceTimer) clearInterval(presenceTimer);
+  presenceTimer = setInterval(() => {
+    loadRooms();
+    loadPeopleDirectory();
+  }, 8000);
 }
 
-// --- SIDEBAR TABS: CHATS vs PEOPLE (NAMES ONLY) ---
-function switchSidebarTab(tab) {
-  activeSidebarTab = tab;
-  document.getElementById('subtab-chats').classList.toggle('active', tab === 'chats');
-  document.getElementById('subtab-users').classList.toggle('active', tab === 'users');
-  document.getElementById('search-results').classList.add('hidden');
+function authHeaders(json = true) {
+  const h = { Authorization: 'Bearer ' + token };
+  if (json) h['Content-Type'] = 'application/json';
+  return h;
+}
 
-  if (tab === 'chats') {
-    document.getElementById('room-list').classList.remove('hidden');
-    document.getElementById('all-users-list').classList.add('hidden');
-    loadRooms();
+function renderAvatar(el, name, avatarUrl) {
+  if (!el) return;
+  if (avatarUrl) {
+    el.style.backgroundImage = `url('${avatarUrl}')`;
+    el.style.backgroundSize = 'cover';
+    el.style.backgroundPosition = 'center';
+    el.textContent = '';
   } else {
-    document.getElementById('room-list').classList.add('hidden');
-    document.getElementById('all-users-list').classList.remove('hidden');
-    loadAllPeople();
+    el.style.backgroundImage = 'none';
+    el.textContent = (name || 'U').charAt(0).toUpperCase();
   }
 }
 
-async function loadAllPeople() {
-  const res = await fetch('/api/users', {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  if (!res.ok) return;
-  allRegisteredUsers = await res.json();
-  allRegisteredUsers.forEach((u) => {
-    if (u.isOnline) onlineUserIdsSet.add(u.id);
-  });
-  document.getElementById('users-count-badge').textContent = allRegisteredUsers.length;
-  renderAllUsersList(allRegisteredUsers);
-  renderRightPresenceSidePanel();
+// --- SIDEBAR TABS, ROOMS & PEOPLE ---
+function switchSidebarTab(tab) {
+  document.getElementById('subtab-chats').classList.toggle('active', tab === 'chats');
+  document.getElementById('subtab-users').classList.toggle('active', tab === 'users');
+  document.getElementById('room-list').classList.toggle('hidden', tab !== 'chats');
+  document.getElementById('all-users-list').classList.toggle('hidden', tab !== 'users');
 }
 
-function renderAllUsersList(users) {
-  const container = document.getElementById('all-users-list');
-  if (!container) return;
-  container.innerHTML = '';
+async function loadRooms() {
+  try {
+    const res = await fetch('/api/rooms', { headers: authHeaders(false) });
+    if (res.status === 401 || res.status === 403) return logout();
+    if (!res.ok) return;
+    myRoomsCache = await res.json();
 
-  if (users.length === 0) {
-    container.innerHTML = `<div style="padding:20px;text-align:center;color:#667781;font-size:13px;">No other users found.</div>`;
+    const list = document.getElementById('room-list');
+    list.innerHTML = '';
+    if (myRoomsCache.length === 0) {
+      list.innerHTML = '<div style="padding:18px;color:#667781;font-size:13px;text-align:center;">No chats yet. Click <strong>People</strong> or search a name above to start chatting!</div>';
+      return;
+    }
+
+    myRoomsCache.forEach(room => {
+      const title = room.display_name || room.name || 'Chat';
+      const item = document.createElement('div');
+      item.className = 'room-item' + (room.id === activeRoomId ? ' active' : '');
+      item.innerHTML = `
+        <div class="avatar-circle">${escapeHtml(title.charAt(0).toUpperCase())}</div>
+        <div class="room-info">
+          <strong>${room.is_group ? '👥 ' : ''}${escapeHtml(title)}</strong>
+          <small>${room.is_group ? 'Group Chat' : '🔒 Private Chat'}</small>
+        </div>
+      `;
+      item.onclick = () => openRoom(room);
+      list.appendChild(item);
+    });
+  } catch (err) {
+    console.error('loadRooms error:', err);
+  }
+}
+
+async function loadPeopleDirectory() {
+  try {
+    const res = await fetch('/api/users/search?q=_', { headers: authHeaders(false) });
+    if (!res.ok) return;
+    allUsersCache = await res.json();
+
+    document.getElementById('users-count-badge').textContent = allUsersCache.length;
+    document.getElementById('header-online-count').textContent = allUsersCache.length;
+    document.getElementById('online-panel-count').textContent = allUsersCache.length;
+    document.getElementById('offline-panel-count').textContent = 0;
+
+    // Render People Tab
+    const peopleList = document.getElementById('all-users-list');
+    peopleList.innerHTML = '';
+    allUsersCache.forEach(u => {
+      const uname = u.username || u.name || 'User';
+      const row = document.createElement('div');
+      row.className = 'room-item';
+      row.innerHTML = `
+        <div class="avatar-circle">${escapeHtml(uname.charAt(0).toUpperCase())}</div>
+        <div class="room-info">
+          <strong>${escapeHtml(uname)}</strong>
+          <small>${escapeHtml(u.bio || 'Hey there! I am using CloakBox.')}</small>
+        </div>
+      `;
+      row.onclick = () => startDirectChat(u);
+      peopleList.appendChild(row);
+    });
+
+    // Render Right Presence Panel
+    const onlineList = document.getElementById('online-now-list');
+    onlineList.innerHTML = '';
+    allUsersCache.forEach(u => {
+      const uname = u.username || u.name || 'User';
+      const div = document.createElement('div');
+      div.className = 'presence-item';
+      div.innerHTML = `
+        <div class="avatar-wrap">
+          <div class="avatar-circle" style="width:34px;height:34px;font-size:13px;">${escapeHtml(uname.charAt(0).toUpperCase())}</div>
+          <span class="status-dot online"></span>
+        </div>
+        <div>
+          <strong style="font-size:13px;">${escapeHtml(uname)}</strong>
+          <div style="font-size:11px;color:#008069;">Tap to chat</div>
+        </div>
+      `;
+      div.onclick = () => startDirectChat(u);
+      onlineList.appendChild(div);
+    });
+  } catch (err) {
+    console.error('loadPeopleDirectory error:', err);
+  }
+}
+
+async function handleSidebarSearch() {
+  const q = document.getElementById('user-search-input').value.trim();
+  const dropdown = document.getElementById('search-results');
+  if (!q) {
+    dropdown.classList.add('hidden');
     return;
   }
 
-  users.forEach((u) => {
-    const isOnline = onlineUserIdsSet.has(u.id);
-    const div = document.createElement('div');
-    div.className = 'room-item';
-    div.innerHTML = `
-      <div class="avatar-wrap">
-        <div class="avatar-circle">${renderAvatarHtml(u.name, u.avatar_url)}</div>
-        <span class="status-dot ${isOnline ? 'online' : 'offline'}"></span>
-      </div>
-      <div class="room-meta">
-        <div class="room-top-row">
-          <strong>${escapeHtml(u.name)}</strong>
-          <span class="tag">${isOnline ? '🟢 Online' : 'Offline'}</span>
-        </div>
-        <div class="room-sub-row">${escapeHtml(u.about || 'Hey there! I am using MailChat.')}</div>
-      </div>
-    `;
-    div.onclick = () => {
-      switchSidebarTab('chats');
-      startPrivateChat(u.id);
-    };
-    container.appendChild(div);
+  const res = await fetch('/api/users/search?q=' + encodeURIComponent(q), {
+    headers: authHeaders(false)
   });
+  if (!res.ok) return;
+  const users = await res.json();
+
+  dropdown.innerHTML = '';
+  if (users.length === 0) {
+    dropdown.innerHTML = '<div style="padding:10px;font-size:12px;color:#667781;">No matching user found</div>';
+  } else {
+    users.forEach(u => {
+      const uname = u.username || u.name || 'User';
+      const item = document.createElement('div');
+      item.className = 'search-item';
+      item.style.padding = '10px 12px';
+      item.style.cursor = 'pointer';
+      item.innerHTML = `<strong>${escapeHtml(uname)}</strong> <span style="font-size:11px;color:#008069;">• Chat</span>`;
+      item.onclick = () => {
+        dropdown.classList.add('hidden');
+        document.getElementById('user-search-input').value = '';
+        startDirectChat(u);
+      };
+      dropdown.appendChild(item);
+    });
+  }
+  dropdown.classList.remove('hidden');
 }
 
-// --- MY PROFILE MODAL (ONLY YOU SEE YOUR OWN EMAIL) ---
+async function startDirectChat(targetUser) {
+  const res = await fetch('/api/rooms/direct', {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({ targetUserId: targetUser.id })
+  });
+  const data = await res.json();
+  if (data.roomId) {
+    activeContact = targetUser;
+    await loadRooms();
+    const roomObj = myRoomsCache.find(r => r.id === data.roomId) || {
+      id: data.roomId,
+      display_name: targetUser.username || targetUser.name,
+      is_group: false
+    };
+    openRoom(roomObj);
+  }
+}
+
+// --- OPEN ROOM & POLL MESSAGES ---
+async function openRoom(room) {
+  activeRoomId = room.id;
+  lastMessageHash = '';
+  const title = room.display_name || room.name || 'Chat';
+
+  document.getElementById('active-room-title').textContent = title;
+  document.getElementById('active-room-subtitle').textContent = room.is_group
+    ? 'Group Conversation • Emails Hidden'
+    : '● Online • Email ID 100% Hidden';
+  renderAvatar(document.getElementById('active-room-avatar'), title, room.avatar_url);
+  document.getElementById('active-room-dot').classList.toggle('hidden', Boolean(room.is_group));
+  document.getElementById('btn-view-profile').classList.toggle('hidden', Boolean(room.is_group));
+  document.getElementById('message-form').classList.remove('hidden');
+
+  if (!room.is_group) {
+    activeContact = allUsersCache.find(u => (u.username || u.name) === title) || {
+      username: title,
+      bio: 'Hey there! I am using CloakBox.'
+    };
+  } else {
+    activeContact = null;
+  }
+
+  await fetchRoomMessages(room.id, true);
+
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    if (activeRoomId === room.id) fetchRoomMessages(room.id, false);
+  }, 2500);
+}
+
+async function fetchRoomMessages(roomId, forceRender = false) {
+  try {
+    const res = await fetch(`/api/rooms/${roomId}/messages`, {
+      headers: authHeaders(false)
+    });
+    if (!res.ok) return;
+    const messages = await res.json();
+
+    const hash = messages.length + ':' + (messages.length ? messages[messages.length - 1].id : '');
+    if (!forceRender && hash === lastMessageHash) return;
+    lastMessageHash = hash;
+
+    const container = document.getElementById('messages-container');
+    container.innerHTML = '';
+
+    if (messages.length === 0) {
+      container.innerHTML = '<div class="empty-state">🔒 Say hello! Your email address is completely hidden.</div>';
+      return;
+    }
+
+    messages.forEach(msg => {
+      const isMine = msg.sender_id === currentUser.id;
+      const senderName = msg.users ? (msg.users.username || msg.users.name) : 'User';
+      const bubble = document.createElement('div');
+      bubble.className = 'message-bubble ' + (isMine ? 'sent' : 'received');
+
+      let mediaHtml = '';
+      if (msg.media_url) {
+        const mtype = msg.media_type || '';
+        if (mtype.startsWith('image/')) {
+          mediaHtml = `<img src="${msg.media_url}" style="max-width:240px;border-radius:8px;margin-top:6px;display:block;" />`;
+        } else if (mtype.startsWith('video/')) {
+          mediaHtml = `<video src="${msg.media_url}" controls style="max-width:240px;border-radius:8px;margin-top:6px;display:block;"></video>`;
+        } else if (mtype.startsWith('audio/')) {
+          mediaHtml = `<audio src="${msg.media_url}" controls style="margin-top:6px;max-width:240px;"></audio>`;
+        } else {
+          mediaHtml = `<div style="margin-top:6px;"><a href="${msg.media_url}" target="_blank">📎 Download Attachment</a></div>`;
+        }
+      }
+
+      const timeStr = msg.created_at
+        ? new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : '';
+
+      bubble.innerHTML = `
+        <div class="msg-meta" style="font-size:11px;font-weight:700;opacity:0.75;margin-bottom:2px;">${escapeHtml(senderName)}</div>
+        <div>${escapeHtml(msg.content || '')}</div>
+        ${mediaHtml}
+        <div style="font-size:10px;opacity:0.65;text-align:right;margin-top:4px;">${timeStr}</div>
+      `;
+      container.appendChild(bubble);
+    });
+
+    container.scrollTop = container.scrollHeight;
+  } catch (err) {
+    console.error('fetchRoomMessages error:', err);
+  }
+}
+
+// --- SEND TEXT, MEDIA, GIFTS & VOICE ---
+async function sendMessage(e) {
+  e.preventDefault();
+  const input = document.getElementById('message-input');
+  let content = input.value.trim();
+  if (!content || !activeRoomId) return;
+
+  if (taggedUser) {
+    content = `@${taggedUser.username || taggedUser.name} ${content}`;
+    clearTag();
+  }
+
+  input.value = '';
+  await postMessageToRoom({ content });
+}
+
+async function postMessageToRoom(payload) {
+  if (!activeRoomId) return;
+  const res = await fetch(`/api/rooms/${activeRoomId}/messages`, {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify(payload)
+  });
+  if (res.ok) {
+    await fetchRoomMessages(activeRoomId, true);
+  }
+}
+
+async function handleMediaUpload(e) {
+  const file = e.target.files[0];
+  if (!file || !activeRoomId) return;
+
+  const fd = new FormData();
+  fd.append('file', file);
+
+  const res = await fetch('/api/upload', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token },
+    body: fd
+  });
+  const data = await res.json();
+  if (data.url) {
+    await postMessageToRoom({
+      content: '',
+      media_url: data.url,
+      media_type: data.mimetype
+    });
+  }
+  e.target.value = '';
+}
+
+function handleTypingInput() {
+  // Placeholder for local input feedback
+}
+
+// --- VIRTUAL GIFTS & TAGGING ---
+function toggleGiftPicker() {
+  document.getElementById('gift-picker-popup').classList.toggle('hidden');
+  document.getElementById('tag-picker-popup').classList.add('hidden');
+}
+
+async function sendGift(emoji, label) {
+  toggleGiftPicker();
+  await postMessageToRoom({ content: `${emoji} Sent a ${label}!` });
+}
+
+function toggleTagPicker() {
+  const popup = document.getElementById('tag-picker-popup');
+  popup.classList.toggle('hidden');
+  document.getElementById('gift-picker-popup').classList.add('hidden');
+  if (!popup.classList.contains('hidden')) searchUsersToTag();
+}
+
+function searchUsersToTag() {
+  const q = document.getElementById('tag-search-input').value.trim().toLowerCase();
+  const list = document.getElementById('tag-search-results');
+  list.innerHTML = '';
+
+  allUsersCache
+    .filter(u => (u.username || u.name || '').toLowerCase().includes(q))
+    .forEach(u => {
+      const uname = u.username || u.name;
+      const div = document.createElement('div');
+      div.style.padding = '8px';
+      div.style.cursor = 'pointer';
+      div.textContent = '@' + uname;
+      div.onclick = () => {
+        taggedUser = u;
+        document.getElementById('tagged-person-label').textContent = '@' + uname;
+        document.getElementById('active-tag-banner').classList.remove('hidden');
+        document.getElementById('tag-picker-popup').classList.add('hidden');
+      };
+      list.appendChild(div);
+    });
+}
+
+function clearTag() {
+  taggedUser = null;
+  document.getElementById('active-tag-banner').classList.add('hidden');
+}
+
+// --- VOICE RECORDING ---
+async function startVoiceRecording() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return alert('Microphone recording is not supported in this browser.');
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaRecorder = new MediaRecorder(stream);
+    audioChunks = [];
+
+    mediaRecorder.ondataavailable = (e) => {
+      if (e.data.size > 0) audioChunks.push(e.data);
+    };
+
+    mediaRecorder.start();
+    voiceSeconds = 0;
+    document.getElementById('voice-recording-bar').classList.remove('hidden');
+    document.getElementById('message-form').classList.add('hidden');
+
+    voiceInterval = setInterval(() => {
+      voiceSeconds++;
+      const mins = String(Math.floor(voiceSeconds / 60)).padStart(2, '0');
+      const secs = String(voiceSeconds % 60).padStart(2, '0');
+      document.getElementById('voice-timer').textContent = `Recording ${mins}:${secs}...`;
+    }, 1000);
+  } catch (err) {
+    alert('Microphone permission denied.');
+  }
+}
+
+function cancelVoiceRecording() {
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    mediaRecorder.stop();
+    mediaRecorder.stream.getTracks().forEach(t => t.stop());
+  }
+  clearInterval(voiceInterval);
+  document.getElementById('voice-recording-bar').classList.add('hidden');
+  document.getElementById('message-form').classList.remove('hidden');
+}
+
+function stopAndSendVoice() {
+  if (!mediaRecorder) return;
+  clearInterval(voiceInterval);
+  document.getElementById('voice-recording-bar').classList.add('hidden');
+  document.getElementById('message-form').classList.remove('hidden');
+
+  mediaRecorder.onstop = async () => {
+    const blob = new Blob(audioChunks, { type: 'audio/webm' });
+    const fd = new FormData();
+    fd.append('file', blob, `voice-${Date.now()}.webm`);
+
+    const res = await fetch('/api/upload', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token },
+      body: fd
+    });
+    const data = await res.json();
+    if (data.url) {
+      await postMessageToRoom({
+        content: '🎤 Voice Message',
+        media_url: data.url,
+        media_type: 'audio/webm'
+      });
+    }
+    mediaRecorder.stream.getTracks().forEach(t => t.stop());
+  };
+
+  mediaRecorder.stop();
+}
+
+// --- 24-HOUR STORIES ---
+async function loadStories() {
+  try {
+    const res = await fetch('/api/stories', { headers: authHeaders(false) });
+    if (!res.ok) return;
+    storiesCache = await res.json();
+
+    const list = document.getElementById('stories-list');
+    list.innerHTML = '';
+    storiesCache.forEach(story => {
+      const uname = story.users ? (story.users.username || story.users.name) : 'User';
+      const el = document.createElement('div');
+      el.className = 'story-circle';
+      el.innerHTML = `
+        <div class="ring">${escapeHtml(uname.charAt(0).toUpperCase())}</div>
+        <span>${escapeHtml(uname)}</span>
+      `;
+      el.onclick = () => viewStory(story);
+      list.appendChild(el);
+    });
+  } catch (err) {
+    console.error('loadStories error:', err);
+  }
+}
+
+function openCreateStoryModal() {
+  document.getElementById('create-story-modal').classList.remove('hidden');
+}
+
+function closeCreateStoryModal() {
+  document.getElementById('create-story-modal').classList.add('hidden');
+}
+
+function toggleCustomStoryPermissions() {
+  const val = document.getElementById('story-privacy-select').value;
+  document.getElementById('story-selected-users-box').classList.toggle('hidden', val !== 'selected');
+}
+
+function searchStoryPermissionUsers() {
+  const q = document.getElementById('story-perm-search').value.trim().toLowerCase();
+  const box = document.getElementById('story-perm-results');
+  box.innerHTML = '';
+  allUsersCache
+    .filter(u => (u.username || u.name || '').toLowerCase().includes(q))
+    .forEach(u => {
+      const uname = u.username || u.name;
+      const div = document.createElement('div');
+      div.style.padding = '6px';
+      div.style.cursor = 'pointer';
+      div.textContent = '+ ' + uname;
+      div.onclick = () => {
+        if (!selectedStoryViewers.includes(uname)) selectedStoryViewers.push(uname);
+        document.getElementById('story-allowed-display').textContent = selectedStoryViewers.join(', ');
+      };
+      box.appendChild(div);
+    });
+}
+
+async function publishStory() {
+  const fileInput = document.getElementById('story-file-input');
+  const caption = document.getElementById('story-caption-input').value.trim();
+  let mediaUrl = '';
+
+  if (fileInput.files[0]) {
+    const fd = new FormData();
+    fd.append('file', fileInput.files[0]);
+    const upRes = await fetch('/api/upload', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token },
+      body: fd
+    });
+    const upData = await upRes.json();
+    if (upData.url) mediaUrl = upData.url;
+  }
+
+  if (!mediaUrl && !caption) {
+    return alert('Please choose an image/video or type a caption for your story.');
+  }
+
+  const res = await fetch('/api/stories', {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({
+      media_url: mediaUrl || 'text-story',
+      caption
+    })
+  });
+
+  if (res.ok) {
+    closeCreateStoryModal();
+    fileInput.value = '';
+    document.getElementById('story-caption-input').value = '';
+    loadStories();
+  }
+}
+
+function viewStory(story) {
+  currentViewingStory = story;
+  const uname = story.users ? (story.users.username || story.users.name) : 'User';
+  document.getElementById('story-viewer-author').textContent = uname;
+  document.getElementById('story-viewer-meta').textContent = new Date(story.created_at).toLocaleString();
+  document.getElementById('story-viewer-caption').textContent = story.caption || '';
+
+  const body = document.getElementById('story-viewer-body');
+  if (story.media_url && story.media_url !== 'text-story') {
+    body.innerHTML = `<img src="${story.media_url}" style="max-width:100%;max-height:360px;border-radius:10px;" />`;
+  } else {
+    body.innerHTML = `<div style="padding:40px 20px;font-size:20px;font-weight:700;color:#fff;">${escapeHtml(story.caption || '')}</div>`;
+  }
+
+  document.getElementById('view-story-modal').classList.remove('hidden');
+}
+
+function closeViewStoryModal(e) {
+  if (e.target.id === 'view-story-modal') forceCloseStoryModal();
+}
+
+function forceCloseStoryModal() {
+  document.getElementById('view-story-modal').classList.add('hidden');
+}
+
+// --- GROUPS ---
+function openGroupModal() {
+  selectedGroupMembers = [];
+  document.getElementById('selected-members-display').textContent = 'None';
+  document.getElementById('group-modal').classList.remove('hidden');
+  searchGroupUsers();
+}
+
+function closeGroupModal() {
+  document.getElementById('group-modal').classList.add('hidden');
+}
+
+function searchGroupUsers() {
+  const q = document.getElementById('group-user-search').value.trim().toLowerCase();
+  const box = document.getElementById('group-search-results');
+  box.innerHTML = '';
+
+  allUsersCache
+    .filter(u => (u.username || u.name || '').toLowerCase().includes(q))
+    .forEach(u => {
+      const uname = u.username || u.name;
+      const div = document.createElement('div');
+      div.style.padding = '8px';
+      div.style.cursor = 'pointer';
+      div.textContent = '+ ' + uname;
+      div.onclick = () => {
+        if (!selectedGroupMembers.find(m => m.id === u.id)) {
+          selectedGroupMembers.push(u);
+          document.getElementById('selected-members-display').textContent =
+            selectedGroupMembers.map(m => m.username || m.name).join(', ');
+        }
+      };
+      box.appendChild(div);
+    });
+}
+
+async function createGroup() {
+  const name = document.getElementById('group-name-input').value.trim();
+  if (!name) return alert('Please enter a group name.');
+
+  const res = await fetch('/api/rooms/group', {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({
+      name,
+      memberIds: selectedGroupMembers.map(m => m.id)
+    })
+  });
+  const data = await res.json();
+  if (data.roomId) {
+    closeGroupModal();
+    await loadRooms();
+    openRoom({ id: data.roomId, display_name: name, is_group: true });
+  }
+}
+
+// --- PROFILE DRAWER, MY PROFILE & PANELS ---
+function toggleRightPresencePanel() {
+  document.getElementById('right-presence-panel').classList.toggle('hidden');
+}
+
+function openContactProfileDrawer() {
+  if (!activeContact) return;
+  const uname = activeContact.username || activeContact.name || 'Contact';
+  document.getElementById('drawer-name').textContent = uname;
+  document.getElementById('drawer-about').textContent = activeContact.bio || 'Hey there! I am using CloakBox.';
+  renderAvatar(document.getElementById('drawer-avatar'), uname, activeContact.avatar_url);
+  document.getElementById('contact-profile-drawer').classList.remove('hidden');
+}
+
+function closeContactProfileDrawer() {
+  document.getElementById('contact-profile-drawer').classList.add('hidden');
+}
+
 function openMyProfileModal() {
-  pendingAvatarUrl = currentUser.avatar_url || null;
-  document.getElementById('edit-profile-name').value = currentUser.name || '';
-  document.getElementById('edit-profile-email').value = currentUser.email || '';
-  document.getElementById('edit-profile-about').value = currentUser.about || 'Hey there! I am using MailChat.';
-  document.getElementById('edit-avatar-preview').innerHTML = renderAvatarHtml(currentUser.name, pendingAvatarUrl);
+  const uname = currentUser.username || currentUser.name || '';
+  document.getElementById('edit-profile-name').value = uname;
+  document.getElementById('edit-profile-email').value = currentUser.email || '(Hidden for Privacy)';
+  document.getElementById('edit-profile-about').value = currentUser.bio || 'Hey there! I am using CloakBox.';
+  renderAvatar(document.getElementById('edit-avatar-preview'), uname, currentUser.avatar_url);
   document.getElementById('my-profile-modal').classList.remove('hidden');
 }
 
@@ -477,772 +855,47 @@ async function uploadMyAvatar(e) {
   fd.append('file', file);
   const res = await fetch('/api/upload', {
     method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: 'Bearer ' + token },
     body: fd
   });
   const data = await res.json();
-  if (res.ok) {
-    pendingAvatarUrl = data.url;
-    document.getElementById('edit-avatar-preview').innerHTML = renderAvatarHtml(currentUser.name, pendingAvatarUrl);
+  if (data.url) {
+    currentUser.avatar_url = data.url;
+    renderAvatar(document.getElementById('edit-avatar-preview'), currentUser.username, data.url);
   }
 }
 
-async function saveMyProfile() {
-  const name = document.getElementById('edit-profile-name').value.trim();
-  const about = document.getElementById('edit-profile-about').value.trim();
-
-  const res = await fetch('/api/profile', {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify({ name, about, avatar_url: pendingAvatarUrl })
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    alert(data.error || 'Failed to update profile');
-    return;
-  }
-  currentUser = { ...currentUser, ...data };
+function saveMyProfile() {
+  const newName = document.getElementById('edit-profile-name').value.trim();
+  const newBio = document.getElementById('edit-profile-about').value.trim();
+  if (newName) currentUser.username = newName;
+  currentUser.bio = newBio;
   localStorage.setItem('mailchat_user', JSON.stringify(currentUser));
-  updateMyHeaderUI();
+  document.getElementById('current-user-name').textContent = currentUser.username;
+  renderAvatar(document.getElementById('my-avatar-circle'), currentUser.username, currentUser.avatar_url);
   closeMyProfileModal();
 }
 
-// --- CONTACT PROFILE DRAWER (NO OTHER USER EMAIL SHOWN) ---
-function openContactProfileDrawer() {
-  if (!activeContactProfile) return;
-  const isOnline = onlineUserIdsSet.has(activeContactProfile.id);
-
-  document.getElementById('drawer-avatar').innerHTML = renderAvatarHtml(
-    activeContactProfile.name,
-    activeContactProfile.avatar_url
-  );
-  document.getElementById('drawer-name').textContent = activeContactProfile.name;
-
-  const badge = document.getElementById('drawer-status-badge');
-  badge.textContent = isOnline ? '● Online Now' : `○ ${formatLastSeen(activeContactProfile.last_seen)}`;
-  badge.style.background = isOnline ? '#e7fce3' : '#f0f2f5';
-  badge.style.color = isOnline ? '#008069' : '#667781';
-
-  document.getElementById('drawer-about').textContent =
-    activeContactProfile.about || 'Hey there! I am using MailChat.';
-  document.getElementById('contact-profile-drawer').classList.remove('hidden');
-}
-
-function closeContactProfileDrawer() {
-  document.getElementById('contact-profile-drawer').classList.add('hidden');
-}
-
-// --- SEARCH STRICTLY BY NAME ONLY ---
-async function handleSidebarSearch() {
-  const q = document.getElementById('user-search-input').value.trim();
-
-  if (activeSidebarTab === 'users') {
-    const filtered = allRegisteredUsers.filter((u) =>
-      u.name.toLowerCase().includes(q.toLowerCase())
-    );
-    renderAllUsersList(filtered);
-    return;
-  }
-
-  const dropdown = document.getElementById('search-results');
-  if (!q) {
-    dropdown.classList.add('hidden');
-    return;
-  }
-
-  const res = await fetch(`/api/users/search?q=${encodeURIComponent(q)}`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  const users = await res.json();
-  dropdown.innerHTML = '';
-
-  if (users.length === 0) {
-    dropdown.innerHTML = '<div class="search-item">No person found with that name</div>';
-  } else {
-    users.forEach((u) => {
-      const isOnline = onlineUserIdsSet.has(u.id);
-      const div = document.createElement('div');
-      div.className = 'search-item';
-      div.innerHTML = `
-        <div>
-          <strong>${escapeHtml(u.name)}</strong> ${isOnline ? '🟢' : ''}
-          <div style="font-size:11px;color:#667781;">${escapeHtml(u.about || 'Available')}</div>
-        </div>
-        <span class="tag">${isOnline ? 'Online' : 'Chat'}</span>
-      `;
-      div.onclick = () => startPrivateChat(u.id);
-      dropdown.appendChild(div);
-    });
-  }
-  dropdown.classList.remove('hidden');
-}
-
-async function startPrivateChat(targetUserId) {
-  document.getElementById('search-results').classList.add('hidden');
-  document.getElementById('user-search-input').value = '';
-
-  const res = await fetch('/api/rooms/private', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify({ targetUserId })
-  });
-  const room = await res.json();
-  await loadRooms();
-  openRoom(room);
-}
-
-// --- ROOMS & MESSAGES ---
-async function loadRooms() {
-  const res = await fetch('/api/rooms', {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  if (res.status === 401 || res.status === 403) return logout();
-
-  const rooms = await res.json();
-  const list = document.getElementById('room-list');
-  if (!list) return;
-  list.innerHTML = '';
-
-  rooms.forEach((r) => {
-    const div = document.createElement('div');
-    div.className = `room-item ${r.id === activeRoomId ? 'active' : ''}`;
-    const isOnline = !r.is_group && r.otherUserId && onlineUserIdsSet.has(r.otherUserId);
-
-    let preview = r.otherAbout || '';
-    if (r.lastMsgType === 'voice') preview = '🎤 Voice message';
-    else if (r.lastMsgType === 'photo') preview = '📷 Photo';
-    else if (r.lastMsgType === 'video') preview = '🎥 Video';
-    else if (r.lastMsgType === 'gift') preview = '🎁 Gift';
-    else if (r.lastMsg) preview = r.lastMsg;
-
-    div.innerHTML = `
-      <div class="avatar-wrap">
-        <div class="avatar-circle">${renderAvatarHtml(r.displayName, r.otherAvatar)}</div>
-        ${!r.is_group ? `<span class="status-dot ${isOnline ? 'online' : 'offline'}"></span>` : ''}
-      </div>
-      <div class="room-meta">
-        <div class="room-top-row">
-          <strong>${escapeHtml(r.displayName)}</strong>
-          <span class="tag">${r.is_group ? 'Group' : isOnline ? 'Online' : 'Private'}</span>
-        </div>
-        <div class="room-sub-row">${escapeHtml(preview)}</div>
-      </div>
-    `;
-    div.onclick = () => openRoom(r);
-    list.appendChild(div);
-  });
-}
-
-async function openRoom(room) {
-  activeRoomId = room.id;
-  if (socket) socket.emit('join_room', room.id);
-  document.getElementById('typing-indicator').classList.add('hidden');
-
-  document.getElementById('active-room-title').textContent = room.displayName;
-  document.getElementById('active-room-avatar').innerHTML = renderAvatarHtml(room.displayName, room.otherAvatar);
-
-  const dot = document.getElementById('active-room-dot');
-  const sub = document.getElementById('active-room-subtitle');
-
-  if (room.is_group) {
-    activeContactProfile = null;
-    dot.classList.add('hidden');
-    sub.textContent = 'Group Conversation';
-    sub.style.color = '#667781';
-    document.getElementById('btn-view-profile').classList.add('hidden');
-    closeContactProfileDrawer();
-  } else {
-    const isOnline = onlineUserIdsSet.has(room.otherUserId);
-    activeContactProfile = {
-      id: room.otherUserId,
-      name: room.displayName,
-      about: room.otherAbout,
-      avatar_url: room.otherAvatar,
-      last_seen: room.otherLastSeen,
-      isOnline
-    };
-    dot.classList.remove('hidden', 'online', 'offline');
-    dot.classList.add(isOnline ? 'online' : 'offline');
-
-    sub.textContent = isOnline
-      ? '● Online now'
-      : formatLastSeen(room.otherLastSeen);
-    sub.style.color = isOnline ? '#00a884' : '#667781';
-    document.getElementById('btn-view-profile').classList.remove('hidden');
-  }
-
-  document.getElementById('message-form').classList.remove('hidden');
-  loadRooms();
-
-  const res = await fetch(`/api/rooms/${room.id}/messages`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  const messages = await res.json();
-  const container = document.getElementById('messages-container');
-  container.innerHTML = '';
-  messages.forEach(renderMessage);
-}
-
-function handleTypingInput() {
-  if (!socket || !activeRoomId) return;
-  socket.emit('typing_status', { roomId: activeRoomId, isTyping: true });
-  clearTimeout(typingTimeout);
-  typingTimeout = setTimeout(() => {
-    socket.emit('typing_status', { roomId: activeRoomId, isTyping: false });
-  }, 2000);
-}
-
-function renderMessage(msg) {
-  const container = document.getElementById('messages-container');
-  const isMine = msg.sender_id === currentUser.id;
-  const div = document.createElement('div');
-  div.className = `msg-bubble ${isMine ? 'msg-mine' : 'msg-other'}`;
-
-  const time = new Date(msg.timestamp).toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit'
-  });
-
-  let tagHtml = '';
-  if (msg.tagged_user_name) {
-    tagHtml = `<div class="msg-tag-pill">@${escapeHtml(msg.tagged_user_name)}</div>`;
-  }
-
-  let bodyHtml = '';
-  if (msg.msg_type === 'voice' && msg.media_url) {
-    bodyHtml = `
-      <div class="voice-note-box">
-        <span>🎤</span>
-        <audio src="${msg.media_url}" controls></audio>
-      </div>
-    `;
-  } else if (msg.msg_type === 'photo' && msg.media_url) {
-    bodyHtml = `<img src="${msg.media_url}" class="msg-media" alt="Photo" />`;
-    if (msg.content) bodyHtml += `<div>${escapeHtml(msg.content)}</div>`;
-  } else if (msg.msg_type === 'video' && msg.media_url) {
-    bodyHtml = `<video src="${msg.media_url}" class="msg-media" controls></video>`;
-    if (msg.content) bodyHtml += `<div>${escapeHtml(msg.content)}</div>`;
-  } else if (msg.msg_type === 'file' && msg.media_url) {
-    bodyHtml = `<a href="${msg.media_url}" target="_blank" download>📄 ${escapeHtml(msg.content || 'Download Media File')}</a>`;
-  } else if (msg.msg_type === 'gift' && msg.gift_data) {
-    const [emoji, label] = msg.gift_data.split('|');
-    bodyHtml = `
-      <div class="gift-card">
-        <span class="gift-emoji">${emoji}</span>
-        <span class="gift-label">${escapeHtml(label)}</span>
-      </div>
-      ${msg.content ? `<div>${escapeHtml(msg.content)}</div>` : ''}
-    `;
-  } else {
-    bodyHtml = `<div>${escapeHtml(msg.content)}</div>`;
-  }
-
-  div.innerHTML = `
-    ${!isMine ? `<div class="msg-sender">${escapeHtml(msg.sender_name)}</div>` : ''}
-    ${tagHtml}
-    ${bodyHtml}
-    <div class="msg-time">${time}</div>
-  `;
-  container.appendChild(div);
-  container.scrollTop = container.scrollHeight;
-}
-
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-// --- VOICE MESSAGE RECORDING ---
-async function startVoiceRecording() {
-  if (!activeRoomId) return;
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    alert('Microphone recording is not supported in this browser.');
-    return;
-  }
-
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    audioChunks = [];
-    mediaRecorder = new MediaRecorder(stream);
-
-    mediaRecorder.ondataavailable = (e) => {
-      if (e.data.size > 0) audioChunks.push(e.data);
-    };
-
-    mediaRecorder.start();
-    voiceSeconds = 0;
-    document.getElementById('voice-timer').textContent = 'Recording 00:00...';
-    document.getElementById('message-form').classList.add('hidden');
-    document.getElementById('voice-recording-bar').classList.remove('hidden');
-
-    voiceTimerInterval = setInterval(() => {
-      voiceSeconds++;
-      const mins = String(Math.floor(voiceSeconds / 60)).padStart(2, '0');
-      const secs = String(voiceSeconds % 60).padStart(2, '0');
-      document.getElementById('voice-timer').textContent = `Recording ${mins}:${secs}...`;
-    }, 1000);
-  } catch (err) {
-    alert('Microphone access denied. Please allow microphone permission in your browser.');
-  }
-}
-
-function cancelVoiceRecording() {
-  clearInterval(voiceTimerInterval);
-  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-    mediaRecorder.onstop = null;
-    mediaRecorder.stop();
-    mediaRecorder.stream.getTracks().forEach((t) => t.stop());
-  }
-  document.getElementById('voice-recording-bar').classList.add('hidden');
-  document.getElementById('message-form').classList.remove('hidden');
-}
-
-function stopAndSendVoice() {
-  clearInterval(voiceTimerInterval);
-  if (!mediaRecorder || mediaRecorder.state === 'inactive') return;
-
-  mediaRecorder.onstop = async () => {
-    mediaRecorder.stream.getTracks().forEach((t) => t.stop());
-    const blob = new Blob(audioChunks, { type: 'audio/webm' });
-    const fd = new FormData();
-    fd.append('file', blob, `voice_${Date.now()}.webm`);
-    fd.append('isVoice', 'true');
-
-    const res = await fetch('/api/upload', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      body: fd
-    });
-    const data = await res.json();
-    if (res.ok && socket && activeRoomId) {
-      socket.emit('send_message', {
-        roomId: activeRoomId,
-        content: '🎤 Voice message',
-        msgType: 'voice',
-        mediaUrl: data.url,
-        taggedUserId: activeTagUser ? activeTagUser.id : null,
-        taggedUserName: activeTagUser ? activeTagUser.name : null
-      });
-      clearTag();
-    }
-  };
-
-  mediaRecorder.stop();
-  document.getElementById('voice-recording-bar').classList.add('hidden');
-  document.getElementById('message-form').classList.remove('hidden');
-}
-
-// --- SEND TEXT, PHOTOS, VIDEOS, GIFTS & TAGGED PERSON ---
-function sendMessage(e) {
-  e.preventDefault();
-  const input = document.getElementById('message-input');
-  if (!input.value.trim() || !activeRoomId || !socket) return;
-
-  clearTimeout(typingTimeout);
-  socket.emit('typing_status', { roomId: activeRoomId, isTyping: false });
-
-  socket.emit('send_message', {
-    roomId: activeRoomId,
-    content: input.value,
-    msgType: 'text',
-    taggedUserId: activeTagUser ? activeTagUser.id : null,
-    taggedUserName: activeTagUser ? activeTagUser.name : null
-  });
-  input.value = '';
-  clearTag();
-}
-
-async function handleMediaUpload(e) {
-  const file = e.target.files[0];
-  if (!file || !activeRoomId) return;
-
-  const formData = new FormData();
-  formData.append('file', file);
-
-  const res = await fetch('/api/upload', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
-    body: formData
-  });
-  const data = await res.json();
-  e.target.value = '';
-
-  if (!res.ok) {
-    alert(data.error || 'Upload failed.');
-    return;
-  }
-
-  const caption = document.getElementById('message-input').value.trim();
-  socket.emit('send_message', {
-    roomId: activeRoomId,
-    content: caption || (data.mediaType === 'file' ? data.originalName : ''),
-    msgType: data.mediaType,
-    mediaUrl: data.url,
-    taggedUserId: activeTagUser ? activeTagUser.id : null,
-    taggedUserName: activeTagUser ? activeTagUser.name : null
-  });
-  document.getElementById('message-input').value = '';
-  clearTag();
-}
-
-function toggleGiftPicker() {
-  document.getElementById('tag-picker-popup').classList.add('hidden');
-  document.getElementById('gift-picker-popup').classList.toggle('hidden');
-}
-
-function sendGift(emoji, label) {
-  if (!activeRoomId || !socket) return;
-  const note = document.getElementById('message-input').value.trim();
-
-  socket.emit('send_message', {
-    roomId: activeRoomId,
-    content: note,
-    msgType: 'gift',
-    giftData: `${emoji}|${label}`,
-    taggedUserId: activeTagUser ? activeTagUser.id : null,
-    taggedUserName: activeTagUser ? activeTagUser.name : null
-  });
-
-  document.getElementById('gift-picker-popup').classList.add('hidden');
-  document.getElementById('message-input').value = '';
-  clearTag();
-}
-
-function toggleTagPicker() {
-  document.getElementById('gift-picker-popup').classList.add('hidden');
-  const popup = document.getElementById('tag-picker-popup');
-  popup.classList.toggle('hidden');
-  if (!popup.classList.contains('hidden')) {
-    document.getElementById('tag-search-input').value = '';
-    searchUsersToTag();
-    document.getElementById('tag-search-input').focus();
-  }
-}
-
-async function searchUsersToTag() {
-  const q = document.getElementById('tag-search-input').value.trim();
-  const box = document.getElementById('tag-search-results');
-
-  const res = await fetch(`/api/users/search?q=${encodeURIComponent(q)}`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  const users = await res.json();
-  box.innerHTML = '';
-
-  users.forEach((u) => {
-    const div = document.createElement('div');
-    div.className = 'search-item';
-    div.innerHTML = `<span>@${escapeHtml(u.name)}</span><span class="tag">Tag</span>`;
-    div.onclick = () => {
-      activeTagUser = { id: u.id, name: u.name };
-      document.getElementById('tagged-person-label').textContent = `@${u.name}`;
-      document.getElementById('active-tag-banner').classList.remove('hidden');
-      document.getElementById('tag-picker-popup').classList.add('hidden');
-    };
-    box.appendChild(div);
-  });
-}
-
-function clearTag() {
-  activeTagUser = null;
-  document.getElementById('active-tag-banner').classList.add('hidden');
-}
-
-// --- 24-HOUR STORIES ---
-async function loadStories() {
-  const res = await fetch('/api/stories', {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  if (!res.ok) return;
-  activeStories = await res.json();
-
-  const list = document.getElementById('stories-list');
-  list.innerHTML = '';
-
-  activeStories.forEach((s) => {
-    const div = document.createElement('div');
-    div.className = 'story-circle';
-    const initial = (s.user_name || '?')[0].toUpperCase();
-    div.innerHTML = `
-      <div class="ring">${escapeHtml(initial)}</div>
-      <span>${escapeHtml(s.user_name)}</span>
-    `;
-    div.onclick = () => openViewStoryModal(s);
-    list.appendChild(div);
-  });
-}
-
-function openCreateStoryModal() {
-  storyAllowedUsers.clear();
-  document.getElementById('story-file-input').value = '';
-  document.getElementById('story-caption-input').value = '';
-  document.getElementById('story-privacy-select').value = 'all';
-  document.getElementById('story-selected-users-box').classList.add('hidden');
-  document.getElementById('story-allowed-display').textContent = 'None';
-  document.getElementById('create-story-modal').classList.remove('hidden');
-}
-
-function closeCreateStoryModal() {
-  document.getElementById('create-story-modal').classList.add('hidden');
-}
-
-function toggleCustomStoryPermissions() {
-  const val = document.getElementById('story-privacy-select').value;
-  const box = document.getElementById('story-selected-users-box');
-  if (val === 'selected') {
-    box.classList.remove('hidden');
-    searchStoryPermissionUsers();
-  } else {
-    box.classList.add('hidden');
-  }
-}
-
-async function searchStoryPermissionUsers() {
-  const q = document.getElementById('story-perm-search').value.trim();
-  const box = document.getElementById('story-perm-results');
-
-  const res = await fetch(`/api/users/search?q=${encodeURIComponent(q)}`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  const users = await res.json();
-  box.innerHTML = '';
-  users.forEach((u) => {
-    const div = document.createElement('div');
-    div.className = 'search-item';
-    div.textContent = `+ Allow ${u.name}`;
-    div.onclick = () => {
-      storyAllowedUsers.set(u.id, u.name);
-      document.getElementById('story-allowed-display').textContent =
-        Array.from(storyAllowedUsers.values()).join(', ');
-    };
-    box.appendChild(div);
-  });
-}
-
-async function publishStory() {
-  const fileInput = document.getElementById('story-file-input');
-  const caption = document.getElementById('story-caption-input').value.trim();
-  const bgColor = document.getElementById('story-bg-color').value;
-  const privacy = document.getElementById('story-privacy-select').value;
-  const allowedUserIds = Array.from(storyAllowedUsers.keys());
-
-  let mediaUrl = null;
-  let mediaType = 'text';
-
-  if (fileInput.files.length > 0) {
-    const fd = new FormData();
-    fd.append('file', fileInput.files[0]);
-    const upRes = await fetch('/api/upload', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      body: fd
-    });
-    const upData = await upRes.json();
-    if (!upRes.ok) {
-      alert(upData.error || 'Story upload failed.');
-      return;
-    }
-    mediaUrl = upData.url;
-    mediaType = upData.mediaType;
-  }
-
-  const res = await fetch('/api/stories', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify({ mediaType, mediaUrl, caption, bgColor, privacy, allowedUserIds })
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    alert(data.error);
-    return;
-  }
-  closeCreateStoryModal();
-  loadStories();
-}
-
-function openViewStoryModal(story) {
-  viewingStoryId = story.id;
-  const card = document.getElementById('story-viewer-card');
-  card.style.background = story.bg_color || '#008069';
-
-  document.getElementById('story-viewer-author').textContent = story.user_name;
-  const timeStr = new Date(story.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  document.getElementById('story-viewer-meta').textContent = `${timeStr} • Privacy: ${story.privacy.toUpperCase()}`;
-
-  const body = document.getElementById('story-viewer-body');
-  if (story.media_type === 'photo' && story.media_url) {
-    body.innerHTML = `<img src="${story.media_url}" alt="Story" />`;
-  } else if (story.media_type === 'video' && story.media_url) {
-    body.innerHTML = `<video src="${story.media_url}" controls autoplay></video>`;
-  } else {
-    body.innerHTML = '';
-  }
-
-  document.getElementById('story-viewer-caption').textContent = story.caption || '';
-
-  const delBtn = document.getElementById('btn-delete-story');
-  if (story.user_id === currentUser.id) delBtn.classList.remove('hidden');
-  else delBtn.classList.add('hidden');
-
-  document.getElementById('view-story-modal').classList.remove('hidden');
-}
-
-function closeViewStoryModal(e) {
-  if (e.target.id === 'view-story-modal') forceCloseStoryModal();
-}
-
-function forceCloseStoryModal() {
-  viewingStoryId = null;
-  document.getElementById('story-viewer-body').innerHTML = '';
-  document.getElementById('view-story-modal').classList.add('hidden');
-}
-
-async function deleteCurrentStory() {
-  if (!viewingStoryId) return;
-  await fetch(`/api/stories/${viewingStoryId}`, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  forceCloseStoryModal();
-  loadStories();
-}
-
-// --- GROUP MODAL (SEARCH BY NAME ONLY) ---
-function openGroupModal() {
-  selectedGroupMembers.clear();
-  document.getElementById('group-name-input').value = '';
-  document.getElementById('group-user-search').value = '';
-  document.getElementById('selected-members-display').textContent = 'None';
-  document.getElementById('group-modal').classList.remove('hidden');
-  searchGroupUsers();
-}
-
-function closeGroupModal() {
-  document.getElementById('group-modal').classList.add('hidden');
-}
-
-async function searchGroupUsers() {
-  const q = document.getElementById('group-user-search').value.trim();
-  const box = document.getElementById('group-search-results');
-
-  const res = await fetch(`/api/users/search?q=${encodeURIComponent(q)}`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  const users = await res.json();
-  box.innerHTML = '';
-  users.forEach((u) => {
-    const div = document.createElement('div');
-    div.className = 'search-item';
-    div.textContent = `+ Add ${u.name}`;
-    div.onclick = () => {
-      selectedGroupMembers.set(u.id, u.name);
-      document.getElementById('selected-members-display').textContent =
-        Array.from(selectedGroupMembers.values()).join(', ');
-    };
-    box.appendChild(div);
-  });
-}
-
-async function createGroup() {
-  const groupName = document.getElementById('group-name-input').value.trim();
-  const memberIds = Array.from(selectedGroupMembers.keys());
-  if (!groupName || memberIds.length === 0) {
-    alert('Enter a group name and select at least one member.');
-    return;
-  }
-
-  const res = await fetch('/api/rooms/group', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify({ groupName, memberIds })
-  });
-  const room = await res.json();
-  closeGroupModal();
-  await loadRooms();
-  openRoom(room);
-}
-
-// --- ADMIN PANEL (NAMES ONLY) ---
-async function openAdminModal() {
-  document.getElementById('admin-app-name').value = currentTheme.app_name || 'MailChat';
-  document.getElementById('admin-primary-color').value = currentTheme.primary_color || '#008069';
-  document.getElementById('admin-bg-color').value = currentTheme.bg_color || '#efeae2';
-  document.getElementById('admin-sidebar-color').value = currentTheme.sidebar_color || '#ffffff';
-  document.getElementById('admin-stories-enabled').checked = currentTheme.stories_enabled !== 0;
-
-  const res = await fetch('/api/admin/users', {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  const data = await res.json();
-  const users = data.users || [];
-  const list = document.getElementById('admin-users-list');
-  list.innerHTML = users
-    .map(
-      (u) => `
-      <div class="search-item">
-        <span>${u.isOnline ? '🟢' : '⚪'} ${escapeHtml(u.name)}</span>
-        <label style="display:flex;align-items:center;gap:4px;margin:0;">
-          <input type="checkbox" ${u.can_post_story ? 'checked' : ''} onchange="toggleUserStoryPerm(${u.id}, this.checked)" />
-          Story
-        </label>
-      </div>`
-    )
-    .join('');
-
+function openAdminModal() {
   document.getElementById('admin-modal').classList.remove('hidden');
-}
-
-async function toggleUserStoryPerm(userId, allowed) {
-  await fetch(`/api/admin/users/${userId}/story-permission`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify({ can_post_story: allowed })
-  });
 }
 
 function closeAdminModal() {
   document.getElementById('admin-modal').classList.add('hidden');
 }
 
-async function saveAdminSettings() {
-  const payload = {
-    app_name: document.getElementById('admin-app-name').value,
-    primary_color: document.getElementById('admin-primary-color').value,
-    bg_color: document.getElementById('admin-bg-color').value,
-    sidebar_color: document.getElementById('admin-sidebar-color').value,
-    stories_enabled: document.getElementById('admin-stories-enabled').checked
-  };
-
-  await fetch('/api/admin/settings', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify(payload)
-  });
+function saveAdminSettings() {
+  const newTitle = document.getElementById('admin-app-name').value.trim();
+  if (newTitle) document.title = newTitle;
   closeAdminModal();
 }
 
-// Initialize
-loadTheme();
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str;
+  return div.innerHTML;
+}
+
 if (token && currentUser) {
-  enterApp();
+  initApp();
 }
