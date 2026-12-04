@@ -1,7 +1,7 @@
 // ============================================================
 // CloakBox (MailChat) Complete Frontend (public/app.js)
 // Safe JSON.parse + 401-Only Logout + Socket/REST Hybrid Messaging
-// Schema-Safe Timestamps (supports created_at, timestamp, or fallback)
+// Mobile Full-Screen Navigation + Schema-Safe Timestamps
 // ============================================================
 
 // --- 1. SAFE LOCALSTORAGE JSON PARSER ---
@@ -132,6 +132,10 @@ function closeInstallGuideModal() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  if (window.innerWidth <= 768) {
+    document.getElementById('right-presence-panel')?.classList.add('hidden');
+  }
+
   await loadAppSettings();
 
   if (authToken && currentUser && currentUser.id) {
@@ -307,6 +311,7 @@ function logout() {
   currentUser = null;
   activeRoom = null;
   clearAuthStorage();
+  document.getElementById('chat-screen')?.classList.remove('mobile-chat-open');
 
   if (pollInterval) {
     clearInterval(pollInterval);
@@ -321,7 +326,7 @@ function logout() {
   showAuthView();
 }
 
-// --- 6. VIEW & SIDEBAR NAVIGATION ---
+// --- 6. VIEW & SIDEBAR NAVIGATION (INCLUDING MOBILE BACK) ---
 function showAuthView() {
   document.getElementById('auth-screen')?.classList.remove('hidden');
   document.getElementById('chat-screen')?.classList.add('hidden');
@@ -330,7 +335,15 @@ function showAuthView() {
 function enterChatApp() {
   document.getElementById('auth-screen')?.classList.add('hidden');
   document.getElementById('chat-screen')?.classList.remove('hidden');
+  if (window.innerWidth <= 768) {
+    document.getElementById('right-presence-panel')?.classList.add('hidden');
+  }
   renderMyHeaderProfile();
+}
+
+function closeMobileChat() {
+  document.getElementById('chat-screen')?.classList.remove('mobile-chat-open');
+  activeRoom = null;
 }
 
 function renderMyHeaderProfile() {
@@ -377,6 +390,7 @@ async function bootstrapDashboard() {
   pollInterval = setInterval(async () => {
     if (!authToken) return;
     await loadRooms();
+    await loadUsers();
     if (activeRoom && activeRoom.id) {
       await loadMessages(activeRoom.id, true);
     }
@@ -461,6 +475,7 @@ async function loadUsers(searchQuery = '') {
     allUsersCache = Array.isArray(users) ? users : [];
     allUsersCache.forEach((u) => {
       if (u.isOnline) onlineUserIds.add(u.id);
+      else onlineUserIds.delete(u.id);
     });
     renderUsersAndPresence();
   } catch (err) {
@@ -522,7 +537,7 @@ function renderUsersAndPresence() {
         : onlineUsers
             .map(
               (u) => `
-              <div class="presence-item" onclick="startPrivateChat('${escapeHtml(String(u.id))}')">
+              <div class="presence-item" onclick="startPrivateChatFromPanel('${escapeHtml(String(u.id))}')">
                 <div class="avatar-wrap">
                   ${renderAvatarHtml(u.avatar_url, u.name)}
                   <span class="status-dot online"></span>
@@ -542,7 +557,7 @@ function renderUsersAndPresence() {
     offlineListEl.innerHTML = offlineUsers
       .map(
         (u) => `
-        <div class="presence-item" onclick="startPrivateChat('${escapeHtml(String(u.id))}')">
+        <div class="presence-item" onclick="startPrivateChatFromPanel('${escapeHtml(String(u.id))}')">
           <div class="avatar-wrap">
             ${renderAvatarHtml(u.avatar_url, u.name)}
             <span class="status-dot offline"></span>
@@ -556,6 +571,13 @@ function renderUsersAndPresence() {
       )
       .join('');
   }
+}
+
+function startPrivateChatFromPanel(userId) {
+  if (window.innerWidth <= 768) {
+    document.getElementById('right-presence-panel')?.classList.add('hidden');
+  }
+  startPrivateChat(userId);
 }
 
 async function handleSidebarSearch() {
@@ -677,6 +699,8 @@ function openRoomById(roomId) {
 
 async function activateRoom(room) {
   activeRoom = room;
+  document.getElementById('chat-screen')?.classList.add('mobile-chat-open');
+
   clearTag();
   document.getElementById('typing-indicator')?.classList.add('hidden');
   document.getElementById('message-form')?.classList.remove('hidden');
