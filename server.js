@@ -3,53 +3,71 @@ const express = require('express');
 const http = require('http');
 const path = require('path');
 const cors = require('cors');
-const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const nodemailer = require('nodemailer');
 const rateLimit = require('express-rate-limit');
 const { createClient } = require('@supabase/supabase-js');
 
+// Use pure-JS bcryptjs (prevents Node 26 native binary crash on Vercel)
+let bcrypt;
+try {
+  bcrypt = require('bcryptjs');
+} catch (_) {
+  bcrypt = require('bcrypt');
+}
+
 const app = express();
 const server = http.createServer(app);
 
-// Trust Vercel / reverse proxy headers for express-rate-limit
+// Trust Vercel / reverse proxy headers
 app.set('trust proxy', 1);
 
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'cloakbox_default_secret_change_in_prod';
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const STORAGE_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || 'cloakbox-media';
 
-const supabase = createClient(SUPABASE_URL || '', SUPABASE_SERVICE_ROLE_KEY || '', {
-  auth: { persistSession: false }
-});
+// --- SAFE SUPABASE INITIALIZATION (Never crashes at module load) ---
+let supabaseClient = null;
+function getSupabase() {
+  if (supabaseClient) return supabaseClient;
+  const url = (process.env.SUPABASE_URL || '').trim();
+  const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!url || !key) {
+    throw new Error('Server configuration error: Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables.');
+  }
+  supabaseClient = createClient(url, key, {
+    auth: { persistSession: false }
+  });
+  return supabaseClient;
+}
 
-// --- SMTP / GMAIL MAILER CONFIGURATION ---
-const smtpUser = (process.env.SMTP_USER || process.env.GMAIL_USER || '').trim();
-const smtpPass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
-const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
-const smtpPort = Number(process.env.SMTP_PORT) || 587;
-const smtpFrom = (process.env.SMTP_FROM || smtpUser).trim();
+// --- SAFE SMTP / GMAIL MAILER (Supports both SMTP_* and GMAIL_* env vars) ---
+function getMailer() {
+  const smtpUser = (process.env.SMTP_USER || process.env.GMAIL_USER || '').trim();
+  const smtpPass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+  const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+  const smtpPort = Number(process.env.SMTP_PORT) || 587;
+  const smtpFrom = (process.env.SMTP_FROM || smtpUser).trim();
 
-const hasSmtp = Boolean(smtpUser && smtpPass);
+  if (!smtpUser || !smtpPass) return null;
 
-const mailer = hasSmtp
-  ? nodemailer.createTransport({
-      host: smtpHost,
-      port: smtpPort,
-      secure: smtpPort === 465,
-      requireTLS: smtpPort !== 465,
-      connectionTimeout: 8000,
-      greetingTimeout: 8000,
-      socketTimeout: 10000,
-      auth: {
-        user: smtpUser,
-        pass: smtpPass
-      }
-    })
-  : null;
+  const transporter = nodemailer.createTransport({
+    host: smtpHost,
+    port: smtpPort,
+    secure: smtpPort === 465,
+    requireTLS: smtpPort !== 465,
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 10000,
+    auth: {
+      user: smtpUser,
+      pass: smtpPass
+    }
+  });
+
+  return { transporter, smtpFrom };
+}
 
 // --- MIDDLEWARE ---
 app.use(cors());
@@ -59,7 +77,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 50,
+  max: 60,
   standardHeaders: true,
   legacyHeaders: false,
   validate: { xForwardedForHeader: false },
@@ -140,7 +158,9 @@ if (require.main === module) {
     }
     onlineSockets.get(userId).add(socket.id);
 
-    await supabase.from('users').update({ last_seen: Date.now() }).eq('id', userId);
+    try {
+      await getSupabase().from('users').update({ last_seen: Date.now() }).eq('id', userId);
+    } catch (_) {}
 
     socket.emit('online_users_sync', getOnlineUserIds());
     io.emit('user_presence_changed', {
@@ -166,6 +186,7 @@ if (require.main === module) {
 
     socket.on('send_message', async (payload) => {
       try {
+        const supabase = getSupabase();
         const {
           roomId,
           content = '',
@@ -212,7 +233,9 @@ if (require.main === module) {
         set.delete(socket.id);
         if (set.size === 0) {
           onlineSockets.delete(userId);
-          await supabase.from('users').update({ last_seen: Date.now() }).eq('id', userId);
+          try {
+            await getSupabase().from('users').update({ last_seen: Date.now() }).eq('id', userId);
+          } catch (_) {}
           io.emit('user_presence_changed', {
             userId: socket.user.id,
             userName,
@@ -229,33 +252,37 @@ if (require.main === module) {
 // REST API ROUTES
 // ============================================================
 
+// --- HEALTH CHECK ---
+app.get('/api/health', (req, res) => {
+  res.json({
+    ok: true,
+    supabaseConfigured: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY),
+    smtpConfigured: Boolean(getMailer())
+  });
+});
+
 // --- APP SETTINGS ---
 app.get('/api/settings', async (req, res) => {
+  const defaults = {
+    app_name: 'CloakBox',
+    primary_color: '#008069',
+    bg_color: '#efeae2',
+    sidebar_color: '#ffffff',
+    stories_enabled: true
+  };
   try {
+    const supabase = getSupabase();
     const { data } = await supabase.from('app_settings').select('*').eq('id', 1).maybeSingle();
-    res.json(
-      data || {
-        app_name: 'CloakBox',
-        primary_color: '#008069',
-        bg_color: '#efeae2',
-        sidebar_color: '#ffffff',
-        stories_enabled: true
-      }
-    );
+    res.json(data || defaults);
   } catch (err) {
-    res.json({
-      app_name: 'CloakBox',
-      primary_color: '#008069',
-      bg_color: '#efeae2',
-      sidebar_color: '#ffffff',
-      stories_enabled: true
-    });
+    res.json(defaults);
   }
 });
 
 // --- REGISTER ---
 app.post('/api/register', authLimiter, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const name = (req.body.name || '').trim();
     const email = (req.body.email || '').trim().toLowerCase();
     const password = req.body.password || '';
@@ -264,7 +291,15 @@ app.post('/api/register', authLimiter, async (req, res) => {
       return res.status(400).json({ error: 'Name, valid Email ID, and password (min 6 chars) are required.' });
     }
 
-    const { data: existing } = await supabase.from('users').select('id').eq('email', email).maybeSingle();
+    const { data: existing, error: lookupErr } = await supabase
+      .from('users')
+      .select('id')
+      .eq('email', email)
+      .maybeSingle();
+
+    if (lookupErr) {
+      return res.status(400).json({ error: `Database error: ${lookupErr.message}` });
+    }
     if (existing) {
       return res.status(400).json({ error: 'An account with this Email ID already exists.' });
     }
@@ -290,6 +325,7 @@ app.post('/api/register', authLimiter, async (req, res) => {
     io.emit('refresh_users');
     res.json({ message: 'Account created successfully! Please log in.' });
   } catch (err) {
+    console.error('Register error:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -297,6 +333,7 @@ app.post('/api/register', authLimiter, async (req, res) => {
 // --- LOGIN ---
 app.post('/api/login', authLimiter, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const email = (req.body.email || '').trim().toLowerCase();
     const password = req.body.password || '';
 
@@ -305,7 +342,10 @@ app.post('/api/login', authLimiter, async (req, res) => {
     }
 
     const { data: user, error } = await supabase.from('users').select('*').eq('email', email).maybeSingle();
-    if (error || !user) {
+    if (error) {
+      return res.status(400).json({ error: `Database error: ${error.message}` });
+    }
+    if (!user) {
       return res.status(401).json({ error: 'Invalid Email ID or Password.' });
     }
 
@@ -329,6 +369,7 @@ app.post('/api/login', authLimiter, async (req, res) => {
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
     res.json({ token, user: payload });
   } catch (err) {
+    console.error('Login error:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -336,12 +377,21 @@ app.post('/api/login', authLimiter, async (req, res) => {
 // --- FORGOT PASSWORD (SEND 6-DIGIT OTP) ---
 app.post('/api/forgot-password', authLimiter, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const email = (req.body.email || '').trim().toLowerCase();
     if (!email) {
       return res.status(400).json({ error: 'Please enter your registered Email ID.' });
     }
 
-    const { data: user } = await supabase.from('users').select('id, name, email').eq('email', email).maybeSingle();
+    const { data: user, error: lookupErr } = await supabase
+      .from('users')
+      .select('id, name, email')
+      .eq('email', email)
+      .maybeSingle();
+
+    if (lookupErr) {
+      return res.status(400).json({ error: `Database error: ${lookupErr.message}` });
+    }
     if (!user) {
       return res.status(404).json({ error: 'No account found with that Email ID.' });
     }
@@ -355,15 +405,16 @@ app.post('/api/forgot-password', authLimiter, async (req, res) => {
       .eq('id', user.id);
 
     if (updateErr) {
-      return res.status(500).json({ error: 'Failed to generate reset code.' });
+      return res.status(500).json({ error: `Failed to save reset code: ${updateErr.message}` });
     }
 
     console.log(`[PASSWORD RESET] Email: ${email} | Reset Code: ${code}`);
 
-    if (mailer) {
+    const mailerConfig = getMailer();
+    if (mailerConfig) {
       try {
-        await mailer.sendMail({
-          from: `"CloakBox Security" <${smtpFrom}>`,
+        await mailerConfig.transporter.sendMail({
+          from: `"CloakBox Security" <${mailerConfig.smtpFrom}>`,
           to: email,
           subject: 'Your CloakBox Password Reset Code',
           text: `Hello ${user.name},\n\nYour 6-digit password reset code is: ${code}\n\nThis code expires in 15 minutes.`,
@@ -383,7 +434,7 @@ app.post('/api/forgot-password', authLimiter, async (req, res) => {
       } catch (mailErr) {
         console.error('SMTP Email Error:', mailErr);
         return res.status(500).json({
-          error: `Email delivery failed (${mailErr.code || mailErr.message}). Check Gmail App Password settings.`
+          error: `Email delivery failed (${mailErr.code || mailErr.message}). Check Gmail App Password in Vercel.`
         });
       }
     }
@@ -392,6 +443,7 @@ app.post('/api/forgot-password', authLimiter, async (req, res) => {
       message: 'SMTP not configured — check your server logs for the 6-digit reset code.'
     });
   } catch (err) {
+    console.error('Forgot password error:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -399,6 +451,7 @@ app.post('/api/forgot-password', authLimiter, async (req, res) => {
 // --- RESET PASSWORD (VERIFY OTP & UPDATE) ---
 app.post('/api/reset-password', authLimiter, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const email = (req.body.email || '').trim().toLowerCase();
     const code = (req.body.code || '').trim();
     const newPassword = req.body.newPassword || '';
@@ -424,6 +477,7 @@ app.post('/api/reset-password', authLimiter, async (req, res) => {
 
     res.json({ message: 'Password updated successfully! You can now log in.' });
   } catch (err) {
+    console.error('Reset password error:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -431,6 +485,7 @@ app.post('/api/reset-password', authLimiter, async (req, res) => {
 // --- USERS DIRECTORY & SEARCH (STRICTLY NO EMAIL EXPOSED) ---
 app.get('/api/users', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     await supabase.from('users').update({ last_seen: Date.now() }).eq('id', req.user.id);
 
     const q = (req.query.q || '').trim();
@@ -460,6 +515,7 @@ app.get('/api/users', authMiddleware, async (req, res) => {
 
 app.get('/api/users/search', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const q = (req.query.q || '').trim();
     if (!q) return res.json([]);
 
@@ -486,6 +542,7 @@ app.get('/api/users/search', authMiddleware, async (req, res) => {
 // --- PROFILE UPDATE ---
 app.put('/api/profile', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const name = (req.body.name || '').trim();
     const about = (req.body.about || '').trim();
     const avatar_url = req.body.avatar_url || null;
@@ -511,6 +568,7 @@ app.put('/api/profile', authMiddleware, async (req, res) => {
 // --- ROOMS & MESSAGING ---
 app.get('/api/rooms', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const myId = req.user.id;
     const { data: memberships, error } = await supabase
       .from('room_members')
@@ -591,6 +649,7 @@ app.get('/api/rooms', authMiddleware, async (req, res) => {
 
 app.post('/api/rooms/private', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const myId = req.user.id;
     const targetUserId = req.body.targetUserId;
     if (!targetUserId) return res.status(400).json({ error: 'Target user is required.' });
@@ -636,6 +695,7 @@ app.post('/api/rooms/private', authMiddleware, async (req, res) => {
 
 app.post('/api/rooms/group', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const groupName = (req.body.groupName || '').trim();
     const memberIds = Array.isArray(req.body.memberIds) ? req.body.memberIds : [];
 
@@ -664,6 +724,7 @@ app.post('/api/rooms/group', authMiddleware, async (req, res) => {
 
 app.get('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const { roomId } = req.params;
     const { data, error } = await supabase
       .from('messages')
@@ -681,6 +742,7 @@ app.get('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
 
 app.post('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const { roomId } = req.params;
     const {
       content = '',
@@ -723,6 +785,7 @@ app.post('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
 // --- MEDIA UPLOAD TO SUPABASE STORAGE ---
 app.post('/api/upload', authMiddleware, upload.single('file'), async (req, res) => {
   try {
+    const supabase = getSupabase();
     if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
     const isVoice = req.body.isVoice === 'true';
@@ -757,6 +820,7 @@ app.post('/api/upload', authMiddleware, upload.single('file'), async (req, res) 
 // --- 24-HOUR STORIES ---
 app.get('/api/stories', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
     const { data, error } = await supabase
       .from('stories')
@@ -783,6 +847,7 @@ app.get('/api/stories', authMiddleware, async (req, res) => {
 
 app.post('/api/stories', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const { mediaType = 'text', mediaUrl = null, caption = '', bgColor = '#008069', privacy = 'all', allowedUserIds = [] } =
       req.body || {};
 
@@ -819,6 +884,7 @@ app.post('/api/stories', authMiddleware, async (req, res) => {
 
 app.delete('/api/stories/:storyId', authMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const { storyId } = req.params;
     await supabase.from('stories').delete().eq('id', storyId).eq('user_id', req.user.id);
     io.emit('refresh_stories');
@@ -831,6 +897,7 @@ app.delete('/api/stories/:storyId', authMiddleware, async (req, res) => {
 // --- ADMIN ENDPOINTS ---
 app.get('/api/admin/users', authMiddleware, adminMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const { data, error } = await supabase
       .from('users')
       .select('id, name, role, can_post_story, last_seen')
@@ -845,6 +912,7 @@ app.get('/api/admin/users', authMiddleware, adminMiddleware, async (req, res) =>
 
 app.post('/api/admin/users/:userId/story-permission', authMiddleware, adminMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const { userId } = req.params;
     const can_post_story = Boolean(req.body.can_post_story);
     await supabase.from('users').update({ can_post_story }).eq('id', userId);
@@ -856,6 +924,7 @@ app.post('/api/admin/users/:userId/story-permission', authMiddleware, adminMiddl
 
 app.post('/api/admin/settings', authMiddleware, adminMiddleware, async (req, res) => {
   try {
+    const supabase = getSupabase();
     const payload = {
       id: 1,
       app_name: (req.body.app_name || 'CloakBox').trim(),
@@ -880,9 +949,15 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
+// Global Express error handler (guarantees JSON instead of HTML crash pages)
+app.use((err, req, res, next) => {
+  console.error('Unhandled Express Error:', err);
+  res.status(500).json({ error: err.message || 'Internal server error' });
+});
+
 if (require.main === module) {
   server.listen(PORT, () => {
-    console.log(`CloakBox server running on port ${PORT} (SMTP configured: ${hasSmtp})`);
+    console.log(`CloakBox server running on port ${PORT} (SMTP configured: ${Boolean(getMailer())})`);
   });
 }
 
