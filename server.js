@@ -564,7 +564,7 @@ app.put('/api/profile', authMiddleware, async (req, res) => {
   }
 });
 
-// --- ROOMS & MESSAGING (Schema-Safe: No 'timestamp' column required) ---
+// --- ROOMS & MESSAGING (Optimized Parallel Queries + Schema-Safe) ---
 app.get('/api/rooms', authMiddleware, async (req, res) => {
   try {
     const supabase = getSupabase();
@@ -578,11 +578,23 @@ app.get('/api/rooms', authMiddleware, async (req, res) => {
     const roomIds = (memberships || []).map((m) => m.room_id);
     if (roomIds.length === 0) return res.json([]);
 
-    const { data: rooms } = await supabase.from('rooms').select('*').in('id', roomIds);
-    const { data: allMembers } = await supabase
-      .from('room_members')
-      .select('room_id, user_id')
-      .in('room_id', roomIds);
+    const [{ data: rooms }, { data: allMembers }, { data: recentMsgs }] = await Promise.all([
+      supabase.from('rooms').select('*').in('id', roomIds),
+      supabase.from('room_members').select('room_id, user_id').in('room_id', roomIds),
+      supabase
+        .from('messages')
+        .select('id, room_id, content, msg_type, created_at')
+        .in('room_id', roomIds)
+        .order('id', { ascending: false })
+        .limit(100)
+    ]);
+
+    const lastMsgByRoom = new Map();
+    for (const m of recentMsgs || []) {
+      if (!lastMsgByRoom.has(m.room_id)) {
+        lastMsgByRoom.set(m.room_id, m);
+      }
+    }
 
     const otherUserIds = [
       ...new Set((allMembers || []).filter((m) => String(m.user_id) !== String(myId)).map((m) => m.user_id))
@@ -598,47 +610,38 @@ app.get('/api/rooms', authMiddleware, async (req, res) => {
 
     const userMap = new Map((otherUsers || []).map((u) => [String(u.id), u]));
 
-    const result = await Promise.all(
-      (rooms || []).map(async (r) => {
-        const { data: lastMsgs } = await supabase
-          .from('messages')
-          .select('*')
-          .eq('room_id', r.id)
-          .order('id', { ascending: false })
-          .limit(1);
+    const result = (rooms || []).map((r) => {
+      const last = lastMsgByRoom.get(r.id) || null;
+      const lastTs = last?.created_at ? new Date(last.created_at).getTime() : last?.id || 0;
 
-        const last = lastMsgs && lastMsgs[0] ? lastMsgs[0] : null;
-        const lastTs = last?.created_at ? new Date(last.created_at).getTime() : last?.id || 0;
-
-        if (r.is_group) {
-          return {
-            ...r,
-            displayName: r.name || 'Group Chat',
-            lastMsg: last?.content || '',
-            lastMsgType: last?.msg_type || 'text',
-            lastTimestamp: lastTs
-          };
-        }
-
-        const otherMember = (allMembers || []).find(
-          (m) => m.room_id === r.id && String(m.user_id) !== String(myId)
-        );
-        const other = otherMember ? userMap.get(String(otherMember.user_id)) : null;
-
+      if (r.is_group) {
         return {
           ...r,
-          displayName: other?.name || 'Private Chat',
-          otherUserId: other?.id || null,
-          otherAvatar: other?.avatar_url || null,
-          otherAbout: other?.about || '',
-          otherLastSeen: other?.last_seen || null,
-          isOnline: other ? isUserOnline(other.id, other.last_seen) : false,
+          displayName: r.name || 'Group Chat',
           lastMsg: last?.content || '',
           lastMsgType: last?.msg_type || 'text',
           lastTimestamp: lastTs
         };
-      })
-    );
+      }
+
+      const otherMember = (allMembers || []).find(
+        (m) => m.room_id === r.id && String(m.user_id) !== String(myId)
+      );
+      const other = otherMember ? userMap.get(String(otherMember.user_id)) : null;
+
+      return {
+        ...r,
+        displayName: other?.name || 'Private Chat',
+        otherUserId: other?.id || null,
+        otherAvatar: other?.avatar_url || null,
+        otherAbout: other?.about || '',
+        otherLastSeen: other?.last_seen || null,
+        isOnline: other ? isUserOnline(other.id, other.last_seen) : false,
+        lastMsg: last?.content || '',
+        lastMsgType: last?.msg_type || 'text',
+        lastTimestamp: lastTs
+      };
+    });
 
     result.sort((a, b) => (b.lastTimestamp || 0) - (a.lastTimestamp || 0));
     res.json(result);
