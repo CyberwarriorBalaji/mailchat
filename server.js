@@ -1,322 +1,437 @@
 require('dotenv').config();
-
 const express = require('express');
 const http = require('http');
-const { Server } = require('socket.io');
-const { createClient } = require('@supabase/supabase-js');
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
-const crypto = require('crypto');
 const path = require('path');
 const cors = require('cors');
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const multer = require('multer');
 const nodemailer = require('nodemailer');
 const rateLimit = require('express-rate-limit');
-const multer = require('multer');
+const { Server } = require('socket.io');
+const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
-// Required for Vercel / reverse proxies so express-rate-limit reads X-Forwarded-For cleanly
+const server = http.createServer(app);
+
+// Trust Vercel / reverse proxy headers for express-rate-limit
 app.set('trust proxy', 1);
 
-const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' } });
-
 const PORT = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_key_change_me';
+const JWT_SECRET = process.env.JWT_SECRET || 'cloakbox_default_secret_change_in_prod';
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const STORAGE_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || 'cloakbox-media';
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-  console.error('\n[ERROR] Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in .env / Environment Variables!\n');
+  console.error('CRITICAL: Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment variables.');
 }
 
-const supabase = createClient(
-  SUPABASE_URL || 'https://placeholder.supabase.co',
-  SUPABASE_SERVICE_ROLE_KEY || 'placeholder',
-  {
-    auth: { persistSession: false }
-  }
-);
-
-const STORAGE_BUCKET = 'mailchat-media';
-
-app.use(cors());
-app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
-
-// --- REAL-TIME ONLINE PRESENCE TRACKER ---
-const onlineUserSockets = new Map();
-
-function addUserConnection(userId, socketId) {
-  const sockets = onlineUserSockets.get(userId) || new Set();
-  const wasOffline = sockets.size === 0;
-  sockets.add(socketId);
-  onlineUserSockets.set(userId, sockets);
-  return wasOffline;
-}
-
-function removeUserConnection(userId, socketId) {
-  const sockets = onlineUserSockets.get(userId);
-  if (!sockets) return false;
-  sockets.delete(socketId);
-  if (sockets.size === 0) {
-    onlineUserSockets.delete(userId);
-    return true;
-  }
-  return false;
-}
-
-function getOnlineUserIds() {
-  return Array.from(onlineUserSockets.keys());
-}
-
-// --- MEMORY MULTER -> DIRECT SUPABASE CLOUD STORAGE UPLOAD ---
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 },
-  fileFilter: (req, file, cb) => {
-    const allowed = /jpeg|jpg|png|gif|webp|mp4|webm|mov|mp3|wav|ogg|m4a|pdf|zip/;
-    const extOk = allowed.test(path.extname(file.originalname).toLowerCase()) || file.mimetype.startsWith('audio/');
-    if (extOk) return cb(null, true);
-    cb(new Error('Unsupported media format.'));
-  }
+const supabase = createClient(SUPABASE_URL || '', SUPABASE_SERVICE_ROLE_KEY || '', {
+  auth: { persistSession: false }
 });
 
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 50,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many requests. Please try again in 15 minutes.' }
-});
+// --- SMTP / GMAIL MAILER CONFIGURATION (Supports both SMTP_* and GMAIL_* env vars) ---
+const smtpUser = (process.env.SMTP_USER || process.env.GMAIL_USER || '').trim();
+const smtpPass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+const smtpPort = Number(process.env.SMTP_PORT) || 587;
+const smtpFrom = (process.env.SMTP_FROM || smtpUser).trim();
 
-const hasSmtp = Boolean(process.env.SMTP_USER && process.env.SMTP_PASS);
+const hasSmtp = Boolean(smtpUser && smtpPass);
+
 const mailer = hasSmtp
   ? nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp.gmail.com',
-      port: Number(process.env.SMTP_PORT) || 465,
-      secure: Number(process.env.SMTP_PORT || 465) === 465,
+      host: smtpHost,
+      port: smtpPort,
+      secure: smtpPort === 465,
+      requireTLS: smtpPort !== 465,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
       auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS
+        user: smtpUser,
+        pass: smtpPass
       }
     })
   : null;
 
-function authenticateToken(req, res, next) {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
-  if (!token) return res.status(401).json({ error: 'Access denied' });
+// --- MIDDLEWARE ---
+app.use(cors());
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true }));
+app.use(express.static(path.join(__dirname, 'public')));
 
-  jwt.verify(token, JWT_SECRET, (err, user) => {
-    if (err) return res.status(403).json({ error: 'Invalid or expired session' });
-    req.user = user;
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { xForwardedForHeader: false },
+  message: { error: 'Too many requests. Please try again in 15 minutes.' }
+});
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024 } // 20 MB
+});
+
+// --- AUTH MIDDLEWARE ---
+function authMiddleware(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+
+  if (!token || token === 'undefined' || token === 'null') {
+    return res.status(401).json({ error: 'Authentication required. Please log in.' });
+  }
+
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = decoded;
     next();
-  });
+  } catch (err) {
+    return res.status(401).json({ error: 'Session expired. Please log in again.' });
+  }
 }
 
-// --- AUTH ROUTES (PERMANENT SUPABASE POSTGRESQL STORAGE) ---
+function adminMiddleware(req, res, next) {
+  if (!req.user || req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin access required.' });
+  }
+  next();
+}
 
+// --- IN-MEMORY ONLINE PRESENCE TRACKER ---
+const onlineSockets = new Map(); // userId -> Set(socketId)
+
+function getOnlineUserIds() {
+  return Array.from(onlineSockets.keys());
+}
+
+function isUserOnline(userId) {
+  const set = onlineSockets.get(String(userId));
+  return Boolean(set && set.size > 0);
+}
+
+// --- SOCKET.IO REAL-TIME ENGINE ---
+const io = new Server(server, {
+  cors: { origin: '*', methods: ['GET', 'POST'] }
+});
+
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+  if (!token) return next(new Error('Unauthorized'));
+  try {
+    socket.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch (err) {
+    next(new Error('Invalid token'));
+  }
+});
+
+io.on('connection', async (socket) => {
+  const userId = String(socket.user.id);
+  const userName = socket.user.name;
+
+  if (!onlineSockets.has(userId)) {
+    onlineSockets.set(userId, new Set());
+  }
+  onlineSockets.get(userId).add(socket.id);
+
+  await supabase.from('users').update({ last_seen: Date.now() }).eq('id', userId);
+
+  socket.emit('online_users_sync', getOnlineUserIds());
+  io.emit('user_presence_changed', {
+    userId: socket.user.id,
+    userName,
+    isOnline: true,
+    onlineUserIds: getOnlineUserIds()
+  });
+
+  socket.on('join_room', (roomId) => {
+    if (roomId) socket.join(String(roomId));
+  });
+
+  socket.on('typing_status', ({ roomId, isTyping }) => {
+    if (!roomId) return;
+    socket.to(String(roomId)).emit('user_typing', {
+      roomId: String(roomId),
+      userId: socket.user.id,
+      userName,
+      isTyping: Boolean(isTyping)
+    });
+  });
+
+  socket.on('send_message', async (payload) => {
+    try {
+      const {
+        roomId,
+        content = '',
+        msgType = 'text',
+        mediaUrl = null,
+        giftData = null,
+        taggedUserId = null,
+        taggedUserName = null
+      } = payload || {};
+
+      if (!roomId) return;
+
+      const { data: msg, error } = await supabase
+        .from('messages')
+        .insert([
+          {
+            room_id: String(roomId),
+            sender_id: socket.user.id,
+            sender_name: userName,
+            content,
+            msg_type: msgType,
+            media_url: mediaUrl,
+            gift_data: giftData,
+            tagged_user_id: taggedUserId,
+            tagged_user_name: taggedUserName,
+            timestamp: Date.now()
+          }
+        ])
+        .select()
+        .single();
+
+      if (!error && msg) {
+        io.to(String(roomId)).emit('receive_message', msg);
+        io.emit('refresh_rooms');
+      }
+    } catch (err) {
+      console.error('Socket send_message error:', err.message);
+    }
+  });
+
+  socket.on('disconnect', async () => {
+    const set = onlineSockets.get(userId);
+    if (set) {
+      set.delete(socket.id);
+      if (set.size === 0) {
+        onlineSockets.delete(userId);
+        await supabase.from('users').update({ last_seen: Date.now() }).eq('id', userId);
+        io.emit('user_presence_changed', {
+          userId: socket.user.id,
+          userName,
+          isOnline: false,
+          onlineUserIds: getOnlineUserIds()
+        });
+      }
+    }
+  });
+});
+
+// ============================================================
+// REST API ROUTES
+// ============================================================
+
+// --- APP SETTINGS ---
+app.get('/api/settings', async (req, res) => {
+  try {
+    const { data } = await supabase.from('app_settings').select('*').eq('id', 1).maybeSingle();
+    res.json(
+      data || {
+        app_name: 'CloakBox',
+        primary_color: '#008069',
+        bg_color: '#efeae2',
+        sidebar_color: '#ffffff',
+        stories_enabled: true
+      }
+    );
+  } catch (err) {
+    res.json({
+      app_name: 'CloakBox',
+      primary_color: '#008069',
+      bg_color: '#efeae2',
+      sidebar_color: '#ffffff',
+      stories_enabled: true
+    });
+  }
+});
+
+// --- REGISTER ---
 app.post('/api/register', authLimiter, async (req, res) => {
   try {
-    const { name, email, password } = req.body;
-    if (!name || !email || !password) {
-      return res.status(400).json({ error: 'Name, Email ID, and Password are required.' });
-    }
-    if (password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-    }
+    const name = (req.body.name || '').trim();
+    const email = (req.body.email || '').trim().toLowerCase();
+    const password = req.body.password || '';
 
-    const cleanEmail = email.trim().toLowerCase();
-    const cleanName = name.trim();
-
-    const { count, error: countErr } = await supabase
-      .from('users')
-      .select('*', { count: 'exact', head: true });
-
-    if (countErr) {
-      console.error('Supabase count error:', countErr);
-      return res.status(500).json({ error: 'Database connection error. Check Supabase setup.' });
+    if (!name || !email || password.length < 6) {
+      return res.status(400).json({ error: 'Name, valid Email ID, and password (min 6 chars) are required.' });
     }
 
+    const { data: existing } = await supabase.from('users').select('id').eq('email', email).maybeSingle();
+    if (existing) {
+      return res.status(400).json({ error: 'An account with this Email ID already exists.' });
+    }
+
+    const { count } = await supabase.from('users').select('*', { count: 'exact', head: true });
     const role = count === 0 ? 'admin' : 'user';
-    const hashedPassword = await bcrypt.hash(password, 10);
+    const password_hash = await bcrypt.hash(password, 10);
 
-    const { error: insertErr } = await supabase.from('users').insert([
+    const { error } = await supabase.from('users').insert([
       {
-        name: cleanName,
-        email: cleanEmail,
-        password: hashedPassword,
+        name,
+        email,
+        password_hash,
         role,
+        about: 'Hey there! I am using CloakBox.',
         can_post_story: true,
         last_seen: Date.now()
       }
     ]);
 
-    if (insertErr) {
-      if (insertErr.code === '23505' || (insertErr.message && insertErr.message.includes('duplicate'))) {
-        return res.status(400).json({ error: 'This Email ID is already registered.' });
-      }
-      console.error('Supabase register error:', insertErr);
-      return res.status(500).json({ error: 'Registration failed.' });
-    }
+    if (error) return res.status(400).json({ error: error.message });
 
     io.emit('refresh_users');
-    res.json({
-      message: `Registered successfully! ${role === 'admin' ? '(You are the Admin)' : ''}`
-    });
+    res.json({ message: 'Account created successfully! Please log in.' });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error during registration.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
+// --- LOGIN ---
 app.post('/api/login', authLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
-    if (!email || !password) return res.status(400).json({ error: 'Email ID and password required.' });
+    const email = (req.body.email || '').trim().toLowerCase();
+    const password = req.body.password || '';
 
-    const cleanEmail = email.trim().toLowerCase();
-    const { data: user, error } = await supabase
-      .from('users')
-      .select('*')
-      .eq('email', cleanEmail)
-      .maybeSingle();
-
-    if (error || !user) {
-      return res.status(400).json({ error: 'Invalid Email ID or Password.' });
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email ID and password are required.' });
     }
 
-    const valid = await bcrypt.compare(password, user.password);
-    if (!valid) return res.status(400).json({ error: 'Invalid Email ID or Password.' });
+    const { data: user, error } = await supabase.from('users').select('*').eq('email', email).maybeSingle();
+    if (error || !user) {
+      return res.status(401).json({ error: 'Invalid Email ID or Password.' });
+    }
 
-    const token = jwt.sign(
-      { id: user.id, name: user.name, email: user.email, role: user.role },
-      JWT_SECRET,
-      { expiresIn: '7d' }
-    );
+    const valid = await bcrypt.compare(password, user.password_hash);
+    if (!valid) {
+      return res.status(401).json({ error: 'Invalid Email ID or Password.' });
+    }
 
-    res.json({
-      token,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        about: user.about,
-        avatar_url: user.avatar_url,
-        role: user.role,
-        can_post_story: user.can_post_story
-      }
-    });
+    await supabase.from('users').update({ last_seen: Date.now() }).eq('id', user.id);
+
+    const payload = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role || 'user',
+      about: user.about || 'Hey there! I am using CloakBox.',
+      avatar_url: user.avatar_url || null,
+      can_post_story: user.can_post_story !== false
+    };
+
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '30d' });
+    res.json({ token, user: payload });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Login failed.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
+// --- FORGOT PASSWORD (SEND 6-DIGIT OTP) ---
 app.post('/api/forgot-password', authLimiter, async (req, res) => {
   try {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'Please enter your registered Email ID.' });
+    const email = (req.body.email || '').trim().toLowerCase();
+    if (!email) {
+      return res.status(400).json({ error: 'Please enter your registered Email ID.' });
+    }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const { data: user, error } = await supabase
-      .from('users')
-      .select('id, email')
-      .eq('email', cleanEmail)
-      .maybeSingle();
-
-    if (error || !user) {
+    const { data: user } = await supabase.from('users').select('id, name, email').eq('email', email).maybeSingle();
+    if (!user) {
       return res.status(404).json({ error: 'No account found with that Email ID.' });
     }
 
-    const resetToken = crypto.randomInt(100000, 999999).toString();
-    const expires = Date.now() + 15 * 60 * 1000;
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const expires = Date.now() + 15 * 60 * 1000; // 15 mins
 
-    const { error: updErr } = await supabase
+    const { error: updateErr } = await supabase
       .from('users')
-      .update({ reset_token: resetToken, reset_expires: expires })
+      .update({ reset_token: code, reset_expires: expires })
       .eq('id', user.id);
 
-    if (updErr) return res.status(500).json({ error: 'Failed to generate reset code.' });
+    if (updateErr) {
+      return res.status(500).json({ error: 'Failed to generate reset code.' });
+    }
+
+    console.log(`[PASSWORD RESET] Email: ${email} | Reset Code: ${code}`);
 
     if (mailer) {
       try {
-        const senderEmail = process.env.SMTP_FROM || process.env.SMTP_USER;
         await mailer.sendMail({
-          from: `"MailChat Security" <${senderEmail}>`,
-          to: cleanEmail,
-          subject: 'Your MailChat Password Reset Code',
+          from: `"CloakBox Security" <${smtpFrom}>`,
+          to: email,
+          subject: 'Your CloakBox Password Reset Code',
+          text: `Hello ${user.name},\n\nYour 6-digit password reset code is: ${code}\n\nThis code expires in 15 minutes.`,
           html: `
-            <div style="font-family:sans-serif;padding:20px;">
-              <h2>Password Reset Request</h2>
-              <p>Use the 6-digit code below to reset your password:</p>
-              <h1 style="letter-spacing:4px;color:#008069;">${resetToken}</h1>
-              <p>This code expires in 15 minutes.</p>
+            <div style="font-family:sans-serif;max-width:460px;margin:auto;padding:20px;border:1px solid #e0e0e0;border-radius:10px;">
+              <h2 style="color:#008069;margin-top:0;">CloakBox Password Reset</h2>
+              <p>Hello <strong>${user.name}</strong>,</p>
+              <p>Use the 6-digit verification code below to reset your password:</p>
+              <div style="font-size:28px;font-weight:bold;letter-spacing:6px;background:#f0f2f5;padding:14px;text-align:center;border-radius:8px;color:#111b21;">
+                ${code}
+              </div>
+              <p style="font-size:12px;color:#667781;margin-top:16px;">This code is valid for 15 minutes. If you did not request a reset, ignore this email.</p>
             </div>
           `
         });
-        return res.json({ message: 'Reset code sent! Check your email inbox.' });
+        return res.json({ message: 'Reset code sent! Check your email inbox (and Spam folder).' });
       } catch (mailErr) {
         console.error('SMTP Email Error:', mailErr);
-        return res.status(500).json({ error: 'Failed to send email. Verify SMTP settings.' });
+        return res.status(500).json({
+          error: `Email delivery failed (${mailErr.code || mailErr.message}). Check Gmail App Password settings.`
+        });
       }
-    } else {
-      console.log(`\n[PASSWORD RESET] Email: ${cleanEmail} | Reset Code: ${resetToken}\n`);
-      return res.json({
-        message: 'SMTP not configured — check your server logs for the 6-digit reset code.'
-      });
     }
+
+    res.json({
+      message: 'SMTP not configured — check your server logs for the 6-digit reset code.'
+    });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
+// --- RESET PASSWORD (VERIFY OTP & UPDATE) ---
 app.post('/api/reset-password', authLimiter, async (req, res) => {
   try {
-    const { email, code, newPassword } = req.body;
-    if (!email || !code || !newPassword) {
-      return res.status(400).json({ error: 'All fields are required.' });
-    }
-    if (newPassword.length < 6) {
-      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    const email = (req.body.email || '').trim().toLowerCase();
+    const code = (req.body.code || '').trim();
+    const newPassword = req.body.newPassword || '';
+
+    if (!email || !code || newPassword.length < 6) {
+      return res.status(400).json({ error: 'Email, 6-digit code, and new password (min 6 chars) are required.' });
     }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const { data: user, error } = await supabase
+    const { data: user } = await supabase.from('users').select('*').eq('email', email).maybeSingle();
+    if (!user || !user.reset_token || String(user.reset_token) !== code) {
+      return res.status(400).json({ error: 'Invalid reset code.' });
+    }
+
+    if (user.reset_expires && Date.now() > Number(user.reset_expires)) {
+      return res.status(400).json({ error: 'Reset code has expired. Please request a new one.' });
+    }
+
+    const password_hash = await bcrypt.hash(newPassword, 10);
+    await supabase
       .from('users')
-      .select('id, reset_token, reset_expires')
-      .eq('email', cleanEmail)
-      .maybeSingle();
-
-    if (error || !user) return res.status(404).json({ error: 'User not found.' });
-
-    if (user.reset_token !== code.trim() || Date.now() > Number(user.reset_expires)) {
-      return res.status(400).json({ error: 'Invalid or expired reset code.' });
-    }
-
-    const hashed = await bcrypt.hash(newPassword, 10);
-    const { error: updErr } = await supabase
-      .from('users')
-      .update({ password: hashed, reset_token: null, reset_expires: null })
+      .update({ password_hash, reset_token: null, reset_expires: null })
       .eq('id', user.id);
 
-    if (updErr) return res.status(500).json({ error: 'Failed to reset password.' });
     res.json({ message: 'Password updated successfully! You can now log in.' });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-// --- USERS DIRECTORY & SEARCH (STRICTLY BY NAME ONLY — NO EMAIL IDs EXPOSED) ---
-
-app.get('/api/users', authenticateToken, async (req, res) => {
+// --- USERS DIRECTORY & SEARCH (STRICTLY NO EMAIL EXPOSED) ---
+app.get('/api/users', authMiddleware, async (req, res) => {
   try {
     const q = (req.query.q || '').trim();
     let query = supabase
       .from('users')
-      .select('id, name, about, avatar_url, role, last_seen')
+      .select('id, name, about, avatar_url, last_seen, role')
       .neq('id', req.user.id)
       .order('name', { ascending: true });
 
@@ -324,635 +439,446 @@ app.get('/api/users', authenticateToken, async (req, res) => {
       query = query.ilike('name', `%${q}%`);
     }
 
-    const { data: rows, error } = await query;
-    if (error) return res.status(500).json({ error: 'Failed to load users.' });
+    const { data, error } = await query;
+    if (error) return res.status(400).json({ error: error.message });
 
-    const withStatus = (rows || []).map((u) => ({
-      id: u.id,
-      name: u.name,
-      about: u.about,
-      avatar_url: u.avatar_url,
-      role: u.role,
-      last_seen: u.last_seen,
-      isOnline: onlineUserSockets.has(u.id)
+    const enriched = (data || []).map((u) => ({
+      ...u,
+      isOnline: isUserOnline(u.id)
     }));
-    res.json(withStatus);
+
+    res.json(enriched);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to load users.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/users/search', authenticateToken, async (req, res) => {
+app.get('/api/users/search', authMiddleware, async (req, res) => {
   try {
     const q = (req.query.q || '').trim();
-    let query = supabase
+    if (!q) return res.json([]);
+
+    const { data, error } = await supabase
       .from('users')
       .select('id, name, about, avatar_url, last_seen')
       .neq('id', req.user.id)
-      .order('name', { ascending: true })
-      .limit(50);
+      .ilike('name', `%${q}%`)
+      .limit(20);
 
-    if (q) {
-      query = query.ilike('name', `%${q}%`);
-    }
+    if (error) return res.status(400).json({ error: error.message });
 
-    const { data: rows, error } = await query;
-    if (error) return res.status(500).json({ error: 'Search failed.' });
-
-    const withStatus = (rows || []).map((u) => ({
-      id: u.id,
-      name: u.name,
-      about: u.about,
-      avatar_url: u.avatar_url,
-      last_seen: u.last_seen,
-      isOnline: onlineUserSockets.has(u.id)
-    }));
-    res.json(withStatus);
+    res.json(
+      (data || []).map((u) => ({
+        ...u,
+        isOnline: isUserOnline(u.id)
+      }))
+    );
   } catch (err) {
-    res.status(500).json({ error: 'Search failed.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-app.put('/api/profile', authenticateToken, async (req, res) => {
+// --- PROFILE UPDATE ---
+app.put('/api/profile', authMiddleware, async (req, res) => {
   try {
-    const { name, about, avatar_url } = req.body;
+    const name = (req.body.name || '').trim();
+    const about = (req.body.about || '').trim();
+    const avatar_url = req.body.avatar_url || null;
+
     if (!name) return res.status(400).json({ error: 'Display Name is required.' });
 
-    const cleanName = name.trim();
-    const cleanAbout = (about || 'Hey there! I am using MailChat.').trim();
-
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from('users')
-      .update({ name: cleanName, about: cleanAbout, avatar_url: avatar_url || null })
-      .eq('id', req.user.id);
+      .update({ name, about, avatar_url })
+      .eq('id', req.user.id)
+      .select('id, name, email, role, about, avatar_url, can_post_story')
+      .single();
 
-    if (error) return res.status(500).json({ error: 'Failed to update profile.' });
+    if (error) return res.status(400).json({ error: error.message });
 
-    io.emit('refresh_rooms');
     io.emit('refresh_users');
-    res.json({
-      id: req.user.id,
-      name: cleanName,
-      email: req.user.email,
-      about: cleanAbout,
-      avatar_url: avatar_url || null,
-      role: req.user.role
-    });
+    res.json(data);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to update profile.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-// --- MEDIA & VOICE UPLOAD -> SUPABASE CLOUD STORAGE ---
-app.post('/api/upload', authenticateToken, upload.single('file'), async (req, res) => {
+// --- ROOMS & MESSAGING ---
+app.get('/api/rooms', authMiddleware, async (req, res) => {
   try {
-    if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
-
-    const ext = path.extname(req.file.originalname).toLowerCase() || '.webm';
-    const isVoiceNote = req.body.isVoice === 'true';
-
-    let mediaType = 'file';
-    if (isVoiceNote) mediaType = 'voice';
-    else if (['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(ext)) mediaType = 'photo';
-    else if (['.mp4', '.webm', '.mov'].includes(ext) && !req.file.mimetype.startsWith('audio/')) mediaType = 'video';
-    else if (['.mp3', '.wav', '.ogg', '.m4a'].includes(ext) || req.file.mimetype.startsWith('audio/')) mediaType = 'voice';
-
-    const filePath = `${req.user.id}/${Date.now()}_${crypto.randomInt(1000, 9999)}${ext}`;
-
-    const { error: uploadErr } = await supabase.storage
-      .from(STORAGE_BUCKET)
-      .upload(filePath, req.file.buffer, {
-        contentType: req.file.mimetype,
-        upsert: false
-      });
-
-    if (uploadErr) {
-      console.error('Supabase Storage upload error:', uploadErr);
-      return res.status(500).json({ error: 'Failed to upload media to cloud storage.' });
-    }
-
-    const { data: publicUrlData } = supabase.storage
-      .from(STORAGE_BUCKET)
-      .getPublicUrl(filePath);
-
-    res.json({
-      url: publicUrlData.publicUrl,
-      mediaType,
-      originalName: req.file.originalname
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Upload failed.' });
-  }
-});
-
-// --- ROOMS & CHATS (SUPABASE POSTGRESQL) ---
-
-app.post('/api/rooms/private', authenticateToken, async (req, res) => {
-  try {
-    const { targetUserId } = req.body;
     const myId = req.user.id;
-    if (!targetUserId || targetUserId === myId) {
-      return res.status(400).json({ error: 'Valid target user required.' });
-    }
+    const { data: memberships, error } = await supabase
+      .from('room_members')
+      .select('room_id')
+      .eq('user_id', myId);
 
-    const roomId = myId < targetUserId ? `dm_${myId}_${targetUserId}` : `dm_${targetUserId}_${myId}`;
+    if (error) return res.status(400).json({ error: error.message });
+    const roomIds = (memberships || []).map((m) => m.room_id);
+    if (roomIds.length === 0) return res.json([]);
 
-    const { data: targetUser, error } = await supabase
+    const { data: rooms } = await supabase.from('rooms').select('*').in('id', roomIds);
+    const { data: allMembers } = await supabase
+      .from('room_members')
+      .select('room_id, user_id')
+      .in('room_id', roomIds);
+
+    const otherUserIds = [
+      ...new Set((allMembers || []).filter((m) => String(m.user_id) !== String(myId)).map((m) => m.user_id))
+    ];
+
+    const { data: otherUsers } =
+      otherUserIds.length > 0
+        ? await supabase
+            .from('users')
+            .select('id, name, about, avatar_url, last_seen')
+            .in('id', otherUserIds)
+        : { data: [] };
+
+    const userMap = new Map((otherUsers || []).map((u) => [String(u.id), u]));
+
+    const result = await Promise.all(
+      (rooms || []).map(async (r) => {
+        const { data: lastMsgs } = await supabase
+          .from('messages')
+          .select('content, msg_type, timestamp')
+          .eq('room_id', r.id)
+          .order('timestamp', { ascending: false })
+          .limit(1);
+
+        const last = lastMsgs && lastMsgs[0] ? lastMsgs[0] : null;
+
+        if (r.is_group) {
+          return {
+            ...r,
+            displayName: r.name || 'Group Chat',
+            lastMsg: last?.content || '',
+            lastMsgType: last?.msg_type || 'text',
+            lastTimestamp: last?.timestamp || 0
+          };
+        }
+
+        const otherMember = (allMembers || []).find(
+          (m) => m.room_id === r.id && String(m.user_id) !== String(myId)
+        );
+        const other = otherMember ? userMap.get(String(otherMember.user_id)) : null;
+
+        return {
+          ...r,
+          displayName: other?.name || 'Private Chat',
+          otherUserId: other?.id || null,
+          otherAvatar: other?.avatar_url || null,
+          otherAbout: other?.about || '',
+          otherLastSeen: other?.last_seen || null,
+          isOnline: other ? isUserOnline(other.id) : false,
+          lastMsg: last?.content || '',
+          lastMsgType: last?.msg_type || 'text',
+          lastTimestamp: last?.timestamp || 0
+        };
+      })
+    );
+
+    result.sort((a, b) => (b.lastTimestamp || 0) - (a.lastTimestamp || 0));
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/rooms/private', authMiddleware, async (req, res) => {
+  try {
+    const myId = req.user.id;
+    const targetUserId = req.body.targetUserId;
+    if (!targetUserId) return res.status(400).json({ error: 'Target user is required.' });
+
+    const { data: targetUser } = await supabase
       .from('users')
       .select('id, name, about, avatar_url, last_seen')
       .eq('id', targetUserId)
       .maybeSingle();
 
-    if (error || !targetUser) return res.status(404).json({ error: 'User not found.' });
+    if (!targetUser) return res.status(404).json({ error: 'User not found.' });
 
-    await supabase
-      .from('rooms')
-      .upsert({ id: roomId, name: null, is_group: 0, created_by: myId }, { onConflict: 'id', ignoreDuplicates: true });
+    const sorted = [String(myId), String(targetUserId)].sort();
+    const roomId = `dm_${sorted[0]}_${sorted[1]}`;
+
+    const { data: existingRoom } = await supabase.from('rooms').select('*').eq('id', roomId).maybeSingle();
+    if (!existingRoom) {
+      await supabase.from('rooms').insert([{ id: roomId, is_group: false, name: null }]);
+    }
 
     await supabase.from('room_members').upsert(
       [
         { room_id: roomId, user_id: myId },
-        { room_id: roomId, user_id: targetUserId }
+        { room_id: roomId, user_id: targetUser.id }
       ],
       { onConflict: 'room_id,user_id', ignoreDuplicates: true }
     );
 
     res.json({
       id: roomId,
+      is_group: false,
       displayName: targetUser.name,
       otherUserId: targetUser.id,
-      otherAbout: targetUser.about,
-      otherAvatar: targetUser.avatar_url,
-      otherLastSeen: targetUser.last_seen,
-      isOnline: onlineUserSockets.has(targetUser.id),
-      is_group: 0
+      otherAvatar: targetUser.avatar_url || null,
+      otherAbout: targetUser.about || '',
+      otherLastSeen: targetUser.last_seen || null,
+      isOnline: isUserOnline(targetUser.id)
     });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Could not open private chat.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/rooms/group', authenticateToken, async (req, res) => {
+app.post('/api/rooms/group', authMiddleware, async (req, res) => {
   try {
-    const { groupName, memberIds } = req.body;
-    if (!groupName || !Array.isArray(memberIds) || memberIds.length === 0) {
-      return res.status(400).json({ error: 'Group name and at least 1 member are required.' });
+    const groupName = (req.body.groupName || '').trim();
+    const memberIds = Array.isArray(req.body.memberIds) ? req.body.memberIds : [];
+
+    if (!groupName || memberIds.length === 0) {
+      return res.status(400).json({ error: 'Group name and at least one member are required.' });
     }
 
-    const roomId = `grp_${Date.now()}_${crypto.randomInt(100, 999)}`;
-    const allMembers = Array.from(new Set([req.user.id, ...memberIds]));
-
+    const roomId = `grp_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const { error: roomErr } = await supabase
       .from('rooms')
-      .insert([{ id: roomId, name: groupName.trim(), is_group: 1, created_by: req.user.id }]);
+      .insert([{ id: roomId, is_group: true, name: groupName }]);
 
-    if (roomErr) return res.status(500).json({ error: 'Could not create group.' });
+    if (roomErr) return res.status(400).json({ error: roomErr.message });
 
-    const memberRows = allMembers.map((uid) => ({ room_id: roomId, user_id: uid }));
-    await supabase.from('room_members').insert(memberRows);
+    const uniqueMembers = [...new Set([req.user.id, ...memberIds])];
+    await supabase
+      .from('room_members')
+      .insert(uniqueMembers.map((uid) => ({ room_id: roomId, user_id: uid })));
 
     io.emit('refresh_rooms');
-    res.json({ id: roomId, displayName: groupName.trim(), is_group: 1 });
+    res.json({ id: roomId, is_group: true, displayName: groupName });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Could not create group.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/rooms', authenticateToken, async (req, res) => {
-  try {
-    const myId = req.user.id;
-
-    const { data: myMemberships, error: memErr } = await supabase
-      .from('room_members')
-      .select('room_id')
-      .eq('user_id', myId);
-
-    if (memErr) return res.status(500).json({ error: 'Failed to load chats.' });
-    const roomIds = (myMemberships || []).map((m) => m.room_id);
-    if (roomIds.length === 0) return res.json([]);
-
-    const { data: roomsData } = await supabase
-      .from('rooms')
-      .select('id, name, is_group')
-      .in('id', roomIds);
-
-    const { data: allRoomMembers } = await supabase
-      .from('room_members')
-      .select('room_id, user_id')
-      .in('room_id', roomIds);
-
-    const otherUserIds = Array.from(
-      new Set((allRoomMembers || []).filter((m) => m.user_id !== myId).map((m) => m.user_id))
-    );
-
-    let otherUsersMap = new Map();
-    if (otherUserIds.length > 0) {
-      const { data: usersData } = await supabase
-        .from('users')
-        .select('id, name, about, avatar_url, last_seen')
-        .in('id', otherUserIds);
-
-      (usersData || []).forEach((u) => otherUsersMap.set(u.id, u));
-    }
-
-    const formatted = await Promise.all(
-      (roomsData || []).map(async (r) => {
-        const { data: lastMsgRows } = await supabase
-          .from('messages')
-          .select('content, msg_type')
-          .eq('room_id', r.id)
-          .order('id', { ascending: false })
-          .limit(1);
-
-        const lastMsgObj = lastMsgRows && lastMsgRows[0] ? lastMsgRows[0] : null;
-
-        let otherUser = null;
-        if (r.is_group === 0) {
-          const partnerMember = (allRoomMembers || []).find(
-            (m) => m.room_id === r.id && m.user_id !== myId
-          );
-          if (partnerMember) {
-            otherUser = otherUsersMap.get(partnerMember.user_id) || null;
-          }
-        }
-
-        return {
-          id: r.id,
-          displayName: r.is_group ? r.name : otherUser ? otherUser.name : 'Private Chat',
-          otherUserId: otherUser ? otherUser.id : null,
-          otherAbout: otherUser ? otherUser.about : null,
-          otherAvatar: otherUser ? otherUser.avatar_url : null,
-          otherLastSeen: otherUser ? otherUser.last_seen : null,
-          isOnline: otherUser ? onlineUserSockets.has(otherUser.id) : false,
-          lastMsg: lastMsgObj ? lastMsgObj.content : null,
-          lastMsgType: lastMsgObj ? lastMsgObj.msg_type : null,
-          is_group: r.is_group
-        };
-      })
-    );
-
-    res.json(formatted);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Failed to load chats.' });
-  }
-});
-
-app.get('/api/rooms/:roomId/messages', authenticateToken, async (req, res) => {
+app.get('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
   try {
     const { roomId } = req.params;
-
-    const { data: member } = await supabase
-      .from('room_members')
-      .select('room_id')
-      .eq('room_id', roomId)
-      .eq('user_id', req.user.id)
-      .maybeSingle();
-
-    if (!member) {
-      return res.status(403).json({ error: 'You are not a member of this conversation.' });
-    }
-
-    const { data: rows, error } = await supabase
+    const { data, error } = await supabase
       .from('messages')
-      .select('id, sender_id, sender_name, content, msg_type, media_url, gift_data, tagged_user_id, tagged_user_name, timestamp')
+      .select('*')
       .eq('room_id', roomId)
-      .order('id', { ascending: true });
+      .order('timestamp', { ascending: true })
+      .limit(200);
 
-    if (error) return res.status(500).json({ error: 'Failed to load messages.' });
-    res.json(rows || []);
+    if (error) return res.status(400).json({ error: error.message });
+    res.json(data || []);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to load messages.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-// --- 24-HOUR STORIES WITH PERMISSIONS ---
-
-app.post('/api/stories', authenticateToken, async (req, res) => {
+// HTTP POST endpoint for sending messages (enables messaging on Vercel serverless)
+app.post('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
   try {
-    const { mediaType, mediaUrl, caption, bgColor, privacy, allowedUserIds } = req.body;
+    const { roomId } = req.params;
+    const {
+      content = '',
+      msgType = 'text',
+      mediaUrl = null,
+      giftData = null,
+      taggedUserId = null,
+      taggedUserName = null
+    } = req.body || {};
 
-    const { data: settings } = await supabase
-      .from('settings')
-      .select('stories_enabled')
-      .eq('id', 1)
+    const { data: msg, error } = await supabase
+      .from('messages')
+      .insert([
+        {
+          room_id: String(roomId),
+          sender_id: req.user.id,
+          sender_name: req.user.name,
+          content,
+          msg_type: msgType,
+          media_url: mediaUrl,
+          gift_data: giftData,
+          tagged_user_id: taggedUserId,
+          tagged_user_name: taggedUserName,
+          timestamp: Date.now()
+        }
+      ])
+      .select()
       .single();
 
-    if (!settings || !settings.stories_enabled) {
-      return res.status(403).json({ error: 'Stories feature is currently disabled by Admin.' });
+    if (error) return res.status(400).json({ error: error.message });
+
+    io.to(String(roomId)).emit('receive_message', msg);
+    io.emit('refresh_rooms');
+    res.json(msg);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- MEDIA UPLOAD TO SUPABASE STORAGE ---
+app.post('/api/upload', authMiddleware, upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
+
+    const isVoice = req.body.isVoice === 'true';
+    const mime = req.file.mimetype || 'application/octet-stream';
+    let mediaType = 'file';
+    if (isVoice || mime.startsWith('audio/')) mediaType = 'voice';
+    else if (mime.startsWith('image/')) mediaType = 'photo';
+    else if (mime.startsWith('video/')) mediaType = 'video';
+
+    const safeExt = path.extname(req.file.originalname || '') || '';
+    const filePath = `${req.user.id}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}${safeExt}`;
+
+    const { error: uploadErr } = await supabase.storage
+      .from(STORAGE_BUCKET)
+      .upload(filePath, req.file.buffer, { contentType: mime, upsert: false });
+
+    if (uploadErr) {
+      return res.status(400).json({ error: `Storage upload error: ${uploadErr.message}` });
     }
 
-    const { data: userRow } = await supabase
-      .from('users')
-      .select('can_post_story')
-      .eq('id', req.user.id)
-      .single();
+    const { data: publicData } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(filePath);
+    res.json({
+      url: publicData.publicUrl,
+      mediaType,
+      originalName: req.file.originalname
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-    if (!userRow || !userRow.can_post_story) {
-      return res.status(403).json({ error: 'Admin has restricted your permission to post stories.' });
+// --- 24-HOUR STORIES ---
+app.get('/api/stories', authMiddleware, async (req, res) => {
+  try {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    const { data, error } = await supabase
+      .from('stories')
+      .select('*')
+      .gte('created_at', cutoff)
+      .order('created_at', { ascending: false });
+
+    if (error) return res.status(400).json({ error: error.message });
+
+    const visible = (data || []).filter((s) => {
+      if (String(s.user_id) === String(req.user.id)) return true;
+      if (s.privacy === 'selected') {
+        const allowed = Array.isArray(s.allowed_user_ids) ? s.allowed_user_ids.map(String) : [];
+        return allowed.includes(String(req.user.id));
+      }
+      return true;
+    });
+
+    res.json(visible);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/stories', authMiddleware, async (req, res) => {
+  try {
+    const { mediaType = 'text', mediaUrl = null, caption = '', bgColor = '#008069', privacy = 'all', allowedUserIds = [] } =
+      req.body || {};
+
+    if (!mediaUrl && !caption) {
+      return res.status(400).json({ error: 'Story caption or media is required.' });
     }
 
-    if (!mediaUrl && (!caption || !caption.trim())) {
-      return res.status(400).json({ error: 'Story requires a photo, video, or text caption.' });
-    }
-
-    const now = Date.now();
-    const expiresAt = now + 24 * 60 * 60 * 1000;
-    const cleanPrivacy = ['all', 'contacts', 'selected'].includes(privacy) ? privacy : 'all';
-    const allowedArr = Array.isArray(allowedUserIds) ? allowedUserIds : [];
-
-    const { data: inserted, error } = await supabase
+    const { data, error } = await supabase
       .from('stories')
       .insert([
         {
           user_id: req.user.id,
           user_name: req.user.name,
-          media_type: mediaType || 'text',
-          media_url: mediaUrl || null,
-          caption: (caption || '').trim(),
-          bg_color: bgColor || '#008069',
-          privacy: cleanPrivacy,
-          allowed_user_ids: allowedArr,
-          created_at: now,
-          expires_at: expiresAt
+          media_type: mediaType,
+          media_url: mediaUrl,
+          caption,
+          bg_color: bgColor,
+          privacy,
+          allowed_user_ids: allowedUserIds,
+          created_at: Date.now()
         }
       ])
-      .select('id')
+      .select()
       .single();
 
-    if (error) return res.status(500).json({ error: 'Failed to publish story.' });
-    io.emit('refresh_stories');
-    res.json({ id: inserted.id, message: 'Story posted for 24 hours!' });
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to publish story.' });
-  }
-});
-
-app.get('/api/stories', authenticateToken, async (req, res) => {
-  try {
-    const myId = req.user.id;
-    const now = Date.now();
-
-    await supabase.from('stories').delete().lte('expires_at', now);
-
-    const { data: stories, error } = await supabase
-      .from('stories')
-      .select('*')
-      .gt('expires_at', now)
-      .order('created_at', { ascending: false });
-
-    if (error) return res.status(500).json({ error: 'Failed to load stories.' });
-
-    const { data: myRooms } = await supabase
-      .from('room_members')
-      .select('room_id')
-      .eq('user_id', myId);
-
-    const roomIds = (myRooms || []).map((r) => r.room_id);
-    let contactIds = new Set();
-
-    if (roomIds.length > 0) {
-      const { data: peers } = await supabase
-        .from('room_members')
-        .select('user_id')
-        .in('room_id', roomIds);
-      (peers || []).forEach((p) => contactIds.add(p.user_id));
-    }
-
-    const visibleStories = (stories || []).filter((s) => {
-      if (s.user_id === myId) return true;
-      if (s.privacy === 'all') return true;
-      if (s.privacy === 'contacts') return contactIds.has(s.user_id);
-      if (s.privacy === 'selected') {
-        const allowed = Array.isArray(s.allowed_user_ids) ? s.allowed_user_ids : [];
-        return allowed.includes(myId);
-      }
-      return false;
-    });
-
-    res.json(visibleStories);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to load stories.' });
-  }
-});
-
-app.delete('/api/stories/:id', authenticateToken, async (req, res) => {
-  try {
-    await supabase
-      .from('stories')
-      .delete()
-      .eq('id', req.params.id)
-      .eq('user_id', req.user.id);
+    if (error) return res.status(400).json({ error: error.message });
 
     io.emit('refresh_stories');
-    res.json({ message: 'Story deleted.' });
-  } catch (err) {
-    res.status(500).json({ error: 'Could not delete story.' });
-  }
-});
-
-// --- THEME & ADMIN CONTROLS ---
-
-app.get('/api/settings', async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('settings')
-      .select('*')
-      .eq('id', 1)
-      .maybeSingle();
-
-    if (error || !data) {
-      return res.json({
-        app_name: 'MailChat',
-        primary_color: '#008069',
-        bg_color: '#efeae2',
-        sidebar_color: '#ffffff',
-        stories_enabled: 1
-      });
-    }
     res.json(data);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to load theme.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/admin/settings', authenticateToken, async (req, res) => {
+app.delete('/api/stories/:storyId', authMiddleware, async (req, res) => {
   try {
-    if (req.user.role !== 'admin') {
-      return res.status(403).json({ error: 'Admin privileges required.' });
-    }
-    const { app_name, primary_color, bg_color, sidebar_color, stories_enabled } = req.body;
-    const storiesFlag = stories_enabled ? 1 : 0;
-
-    const { error } = await supabase
-      .from('settings')
-      .update({
-        app_name,
-        primary_color,
-        bg_color,
-        sidebar_color,
-        stories_enabled: storiesFlag
-      })
-      .eq('id', 1);
-
-    if (error) return res.status(500).json({ error: 'Failed to update settings.' });
-    const updated = { app_name, primary_color, bg_color, sidebar_color, stories_enabled: storiesFlag };
-    io.emit('theme_updated', updated);
+    const { storyId } = req.params;
+    await supabase.from('stories').delete().eq('id', storyId).eq('user_id', req.user.id);
     io.emit('refresh_stories');
-    res.json(updated);
+    res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to update settings.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/admin/users', authenticateToken, async (req, res) => {
+// --- ADMIN ENDPOINTS ---
+app.get('/api/admin/users', authMiddleware, adminMiddleware, async (req, res) => {
   try {
-    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only.' });
-    const { data: rows, error } = await supabase
+    const { data, error } = await supabase
       .from('users')
-      .select('id, name, role, can_post_story')
+      .select('id, name, role, can_post_story, last_seen')
       .order('name', { ascending: true });
 
-    if (error) return res.status(500).json({ error: 'Error fetching users.' });
-    res.json({
-      users: (rows || []).map((u) => ({
-        ...u,
-        isOnline: onlineUserSockets.has(u.id)
-      }))
-    });
+    if (error) return res.status(400).json({ error: error.message });
+    res.json({ users: data || [] });
   } catch (err) {
-    res.status(500).json({ error: 'Error fetching users.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/admin/users/:userId/story-permission', authenticateToken, async (req, res) => {
+app.post('/api/admin/users/:userId/story-permission', authMiddleware, adminMiddleware, async (req, res) => {
   try {
-    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only.' });
-    const { can_post_story } = req.body;
-    await supabase
-      .from('users')
-      .update({ can_post_story: Boolean(can_post_story) })
-      .eq('id', req.params.userId);
-
-    res.json({ message: 'User story permission updated.' });
+    const { userId } = req.params;
+    const can_post_story = Boolean(req.body.can_post_story);
+    await supabase.from('users').update({ can_post_story }).eq('id', userId);
+    res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to update user permission.' });
+    res.status(500).json({ error: err.message });
   }
 });
 
-// --- AUTHENTICATED REAL-TIME SOCKET.IO ---
-io.use((socket, next) => {
-  const token = socket.handshake.auth && socket.handshake.auth.token;
-  if (!token) return next(new Error('Authentication required'));
+app.post('/api/admin/settings', authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const payload = {
+      id: 1,
+      app_name: (req.body.app_name || 'CloakBox').trim(),
+      primary_color: req.body.primary_color || '#008069',
+      bg_color: req.body.bg_color || '#efeae2',
+      sidebar_color: req.body.sidebar_color || '#ffffff',
+      stories_enabled: Boolean(req.body.stories_enabled)
+    };
 
-  jwt.verify(token, JWT_SECRET, (err, user) => {
-    if (err) return next(new Error('Invalid token'));
-    socket.user = user;
-    next();
-  });
-});
+    const { data, error } = await supabase.from('app_settings').upsert([payload]).select().single();
+    if (error) return res.status(400).json({ error: error.message });
 
-io.on('connection', (socket) => {
-  const userId = socket.user.id;
-  const userName = socket.user.name;
-
-  const becameOnline = addUserConnection(userId, socket.id);
-  socket.emit('online_users_sync', getOnlineUserIds());
-  if (becameOnline) {
-    io.emit('user_presence_changed', {
-      userId,
-      userName,
-      isOnline: true,
-      onlineUserIds: getOnlineUserIds()
-    });
+    io.emit('theme_updated', data);
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-
-  socket.on('join_room', async (roomId) => {
-    const { data: member } = await supabase
-      .from('room_members')
-      .select('room_id')
-      .eq('room_id', roomId)
-      .eq('user_id', userId)
-      .maybeSingle();
-
-    if (member) {
-      socket.join(roomId);
-    }
-  });
-
-  socket.on('typing_status', ({ roomId, isTyping }) => {
-    if (!roomId) return;
-    socket.to(roomId).emit('user_typing', {
-      roomId,
-      userId,
-      userName,
-      isTyping: Boolean(isTyping)
-    });
-  });
-
-  socket.on('send_message', async ({ roomId, content, msgType, mediaUrl, giftData, taggedUserId, taggedUserName }) => {
-    if (!roomId) return;
-    const type = msgType || 'text';
-    const cleanText = (content || '').trim();
-    if (type === 'text' && !cleanText) return;
-
-    const { data: member } = await supabase
-      .from('room_members')
-      .select('room_id')
-      .eq('room_id', roomId)
-      .eq('user_id', userId)
-      .maybeSingle();
-
-    if (!member) return;
-
-    const { data: inserted, error } = await supabase
-      .from('messages')
-      .insert([
-        {
-          room_id: roomId,
-          sender_id: userId,
-          sender_name: userName,
-          content: cleanText,
-          msg_type: type,
-          media_url: mediaUrl || null,
-          gift_data: giftData || null,
-          tagged_user_id: taggedUserId || null,
-          tagged_user_name: taggedUserName || null
-        }
-      ])
-      .select('*')
-      .single();
-
-    if (!error && inserted) {
-      io.to(roomId).emit('receive_message', inserted);
-      io.emit('refresh_rooms');
-    }
-  });
-
-  socket.on('disconnect', async () => {
-    const wentOffline = removeUserConnection(userId, socket.id);
-    if (wentOffline) {
-      const now = Date.now();
-      await supabase.from('users').update({ last_seen: now }).eq('id', userId);
-      io.emit('user_presence_changed', {
-        userId,
-        userName,
-        isOnline: false,
-        lastSeen: now,
-        onlineUserIds: getOnlineUserIds()
-      });
-    }
-  });
 });
 
-if (process.env.VERCEL !== '1') {
+// --- SPA FALLBACK ---
+app.get('*', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+if (require.main === module) {
   server.listen(PORT, () => {
-    console.log(`\nServer running on http://localhost:${PORT}`);
-    console.log(`Database Backend: SUPABASE POSTGRESQL + SUPABASE CLOUD STORAGE`);
-    console.log(`SMTP Email Mode: ${hasSmtp ? 'ACTIVE (Sending real emails)' : 'CONSOLE FALLBACK (Configure SMTP in .env)'}\n`);
+    console.log(`CloakBox server running on port ${PORT} (SMTP configured: ${hasSmtp})`);
   });
 }
 
