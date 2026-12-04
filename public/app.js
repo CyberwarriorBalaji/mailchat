@@ -1,6 +1,6 @@
 // ============================================================
 // CloakBox (MailChat) Complete Frontend (public/app.js)
-// Wired to every element & handler in public/index.html
+// Safe JSON.parse + 401-Only Logout + Socket/REST Hybrid Messaging
 // ============================================================
 
 // --- 1. SAFE LOCALSTORAGE JSON PARSER ---
@@ -95,7 +95,8 @@ async function apiFetch(endpoint, options = {}) {
   const text = await response.text();
   const data = safeParseJSON(text, { error: text || `HTTP ${response.status}` });
 
-  if (response.status === 401 || response.status === 403) {
+  // ONLY log out on 401 (expired/invalid token), NEVER on 403 permission checks
+  if (response.status === 401) {
     if (!['/api/login', '/api/register', '/api/forgot-password', '/api/reset-password'].includes(endpoint)) {
       logout();
     }
@@ -378,7 +379,7 @@ async function bootstrapDashboard() {
     if (activeRoom && activeRoom.id) {
       await loadMessages(activeRoom.id, true);
     }
-  }, 4000);
+  }, 3000);
 }
 
 function initSocketSafe() {
@@ -439,7 +440,7 @@ function initSocketSafe() {
     socket.on('refresh_stories', () => loadStories());
     socket.on('theme_updated', (settings) => applyTheme(settings));
   } catch (err) {
-    console.warn('Socket.io unavailable on serverless host; using polling fallback:', err.message);
+    console.warn('Socket.io unavailable on serverless host; using HTTP polling fallback:', err.message);
   }
 }
 
@@ -500,7 +501,6 @@ function renderUsersAndPresence() {
     }
   }
 
-  // Right-side Online Now & Offline lists
   const onlineUsers = allUsersCache.filter((u) => onlineUserIds.has(u.id) || u.isOnline);
   const offlineUsers = allUsersCache.filter((u) => !onlineUserIds.has(u.id) && !u.isOnline);
 
@@ -601,7 +601,7 @@ function selectSearchedUser(userId) {
   startPrivateChat(userId);
 }
 
-// --- 9. ROOMS & CHAT MESSAGING ---
+// --- 9. ROOMS & CHAT MESSAGING (HYBRID SOCKET + REST FALLBACK) ---
 async function loadRooms() {
   try {
     const rooms = await apiFetch('/api/rooms');
@@ -721,7 +721,9 @@ function updateActiveRoomHeaderPresence() {
   const isOnline =
     activeRoom.otherUserId && (onlineUserIds.has(activeRoom.otherUserId) || activeRoom.isOnline);
   if (subEl) {
-    subEl.textContent = isOnline ? '● Online • Email ID Hidden' : `${formatLastSeen(activeRoom.otherLastSeen)} • Email ID Hidden`;
+    subEl.textContent = isOnline
+      ? '● Online • Email ID Hidden'
+      : `${formatLastSeen(activeRoom.otherLastSeen)} • Email ID Hidden`;
   }
   if (dotEl) {
     dotEl.classList.remove('hidden');
@@ -765,7 +767,6 @@ function appendMessageToUI(msg, autoScroll = true) {
   const emptyEl = container.querySelector('.empty-state');
   if (emptyEl) emptyEl.remove();
 
-  // Avoid duplicate message rendering
   if (msg.id && container.querySelector(`[data-msg-id="${msg.id}"]`)) return;
 
   const isMine = currentUser && String(msg.sender_id) === String(currentUser.id);
@@ -800,7 +801,7 @@ function appendMessageToUI(msg, autoScroll = true) {
       : '';
 
   const timeStr = msg.timestamp
-    ? new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    ? new Date(Number(msg.timestamp)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : '';
 
   bubble.innerHTML = `
@@ -826,7 +827,7 @@ function handleTypingInput() {
   }, 1500);
 }
 
-function sendMessage(event) {
+async function sendMessage(event) {
   if (event) event.preventDefault();
   if (!activeRoom) return;
 
@@ -834,24 +835,38 @@ function sendMessage(event) {
   const content = (input?.value || '').trim();
   if (!content) return;
 
-  emitSocketMessage({
+  const payload = {
     roomId: activeRoom.id,
     content,
     msgType: 'text',
     taggedUserId: activeTaggedUser ? activeTaggedUser.id : null,
     taggedUserName: activeTaggedUser ? activeTaggedUser.name : null
-  });
+  };
 
   if (input) input.value = '';
   clearTag();
+  await emitSocketMessage(payload);
 }
 
-function emitSocketMessage(payload) {
+async function emitSocketMessage(payload) {
   if (socket && socket.connected) {
     socket.emit('send_message', payload);
     socket.emit('typing_status', { roomId: payload.roomId, isTyping: false });
-  } else {
-    alert('Real-time WebSocket is not active on Vercel serverless hosting. Deploy server.js on Render or Railway for live instant messaging.');
+    return;
+  }
+
+  // REST HTTP fallback so messaging works seamlessly on Vercel serverless
+  try {
+    const savedMsg = await apiFetch(`/api/rooms/${encodeURIComponent(payload.roomId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    if (savedMsg && savedMsg.id) {
+      appendMessageToUI(savedMsg, true);
+      loadRooms();
+    }
+  } catch (err) {
+    alert(err.message || 'Failed to send message.');
   }
 }
 
@@ -870,7 +885,7 @@ async function handleMediaUpload(event) {
       body: formData
     });
 
-    emitSocketMessage({
+    await emitSocketMessage({
       roomId: activeRoom.id,
       content: uploaded.originalName || file.name,
       msgType: uploaded.mediaType || 'file',
@@ -950,7 +965,7 @@ function stopAndSendVoice() {
         body: formData
       });
 
-      emitSocketMessage({
+      await emitSocketMessage({
         roomId: activeRoom.id,
         content: '🎤 Voice Message',
         msgType: 'voice',
@@ -972,10 +987,10 @@ function toggleGiftPicker() {
   document.getElementById('tag-picker-popup')?.classList.add('hidden');
 }
 
-function sendGift(emoji, label) {
+async function sendGift(emoji, label) {
   if (!activeRoom) return;
   document.getElementById('gift-picker-popup')?.classList.add('hidden');
-  emitSocketMessage({
+  await emitSocketMessage({
     roomId: activeRoom.id,
     content: `Sent ${label}`,
     msgType: 'gift',
@@ -1260,7 +1275,7 @@ function viewStory(storyId) {
   currentViewedStory = story;
 
   document.getElementById('story-viewer-author').textContent = story.user_name || 'User';
-  document.getElementById('story-viewer-meta').textContent = new Date(story.created_at).toLocaleTimeString([], {
+  document.getElementById('story-viewer-meta').textContent = new Date(Number(story.created_at)).toLocaleTimeString([], {
     hour: '2-digit',
     minute: '2-digit'
   });
