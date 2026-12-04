@@ -1,7 +1,7 @@
 // ============================================================
 // CloakBox (MailChat) Complete Frontend (public/app.js)
 // Safe JSON.parse + 401-Only Logout + Socket/REST Hybrid Messaging
-// Mobile Full-Screen Navigation + Schema-Safe Timestamps
+// Mobile Full-Screen Navigation + Instant Room Open + Non-Destructive Poll
 // ============================================================
 
 // --- 1. SAFE LOCALSTORAGE JSON PARSER ---
@@ -624,7 +624,7 @@ function selectSearchedUser(userId) {
   startPrivateChat(userId);
 }
 
-// --- 9. ROOMS & CHAT MESSAGING (HYBRID SOCKET + REST FALLBACK) ---
+// --- 9. ROOMS & CHAT MESSAGING (INSTANT OPEN + NON-DESTRUCTIVE POLLING) ---
 async function loadRooms() {
   try {
     const rooms = await apiFetch('/api/rooms');
@@ -680,13 +680,23 @@ function renderRoomsList() {
 
 async function startPrivateChat(targetUserId) {
   try {
+    // Open immediately from cache if room already exists (eliminates 2s delay)
+    const existing = roomsCache.find(
+      (r) => !r.is_group && String(r.otherUserId) === String(targetUserId)
+    );
+    if (existing) {
+      switchSidebarTab('chats');
+      activateRoom(existing);
+      return;
+    }
+
     const room = await apiFetch('/api/rooms/private', {
       method: 'POST',
       body: JSON.stringify({ targetUserId })
     });
     switchSidebarTab('chats');
-    await loadRooms();
     activateRoom(room);
+    loadRooms();
   } catch (err) {
     alert(err.message || 'Could not open chat.');
   }
@@ -725,6 +735,11 @@ async function activateRoom(room) {
   updateActiveRoomHeaderPresence();
   renderRoomsList();
 
+  const container = document.getElementById('messages-container');
+  if (container) {
+    container.innerHTML = `<div class="empty-state">Loading messages...</div>`;
+  }
+
   if (socket && socket.connected) {
     socket.emit('join_room', room.id);
   }
@@ -760,27 +775,42 @@ function updateActiveRoomHeaderPresence() {
 async function loadMessages(roomId, silent = false) {
   try {
     const messages = await apiFetch(`/api/rooms/${encodeURIComponent(roomId)}/messages`);
-    renderMessagesContainer(Array.isArray(messages) ? messages : [], silent);
+    if (activeRoom && activeRoom.id === roomId) {
+      renderMessagesContainer(Array.isArray(messages) ? messages : [], silent);
+    }
   } catch (err) {
     if (!silent) console.error('Load messages error:', err.message);
   }
 }
 
-function renderMessagesContainer(messages, preserveScroll = false) {
+function renderMessagesContainer(messages, isPolling = false) {
   const container = document.getElementById('messages-container');
   if (!container) return;
 
   const wasAtBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 60;
-  container.innerHTML = '';
 
-  if (messages.length === 0) {
-    container.innerHTML = `<div class="empty-state">🔒 End-to-end private chat. Say hello!</div>`;
+  if (!isPolling) {
+    container.innerHTML = '';
+    if (messages.length === 0) {
+      container.innerHTML = `<div class="empty-state">🔒 End-to-end private chat. Say hello!</div>`;
+      return;
+    }
+    messages.forEach((m) => appendMessageToUI(m, false));
+    container.scrollTop = container.scrollHeight;
     return;
   }
 
-  messages.forEach((m) => appendMessageToUI(m, false));
+  // During 3-second polling: NEVER clear container.innerHTML so active <video>/<audio> players never close or reset
+  if (messages.length === 0) return;
+  let addedAny = false;
+  messages.forEach((m) => {
+    if (m.id && !container.querySelector(`[data-msg-id="${m.id}"]`)) {
+      appendMessageToUI(m, false);
+      addedAny = true;
+    }
+  });
 
-  if (!preserveScroll || wasAtBottom) {
+  if (addedAny && wasAtBottom) {
     container.scrollTop = container.scrollHeight;
   }
 }
@@ -803,9 +833,9 @@ function appendMessageToUI(msg, autoScroll = true) {
   if (msg.msg_type === 'photo' && msg.media_url) {
     mediaHtml = `<img src="${escapeHtml(msg.media_url)}" alt="Photo" style="max-width:240px;border-radius:8px;display:block;margin-bottom:4px;" />`;
   } else if (msg.msg_type === 'video' && msg.media_url) {
-    mediaHtml = `<video src="${escapeHtml(msg.media_url)}" controls style="max-width:250px;border-radius:8px;display:block;margin-bottom:4px;"></video>`;
+    mediaHtml = `<video src="${escapeHtml(msg.media_url)}" controls preload="metadata" playsinline style="max-width:250px;border-radius:8px;display:block;margin-bottom:4px;"></video>`;
   } else if (msg.msg_type === 'voice' && msg.media_url) {
-    mediaHtml = `<audio src="${escapeHtml(msg.media_url)}" controls style="max-width:230px;display:block;margin-bottom:4px;"></audio>`;
+    mediaHtml = `<audio src="${escapeHtml(msg.media_url)}" controls preload="metadata" style="max-width:230px;display:block;margin-bottom:4px;"></audio>`;
   } else if (msg.msg_type === 'file' && msg.media_url) {
     mediaHtml = `<a href="${escapeHtml(msg.media_url)}" target="_blank" rel="noopener" style="color:#008069;font-weight:600;">📎 ${escapeHtml(msg.content || 'Download File')}</a>`;
   } else if (msg.msg_type === 'gift') {
