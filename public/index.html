@@ -2,405 +2,402 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="theme-color" content="#008069" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>CloakBox — Private Messaging</title>
+  <link rel="stylesheet" href="/style.css" />
   <link rel="manifest" href="/manifest.json" />
-  <link rel="icon" href="/icon-192.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="/icon-192.svg" />
-  <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <!-- AUTHENTICATION SCREEN (EMAIL ID FOR LOGIN ONLY) -->
-  <div id="auth-screen" class="auth-wrapper">
+
+  <!-- ============================================================
+       1. AUTHENTICATION SCREEN
+       ============================================================ -->
+  <div id="auth-screen">
     <div class="auth-card">
-      <div class="auth-top-bar">
-        <button type="button" id="auth-install-btn" class="btn-install-pill" onclick="triggerAppInstall()">
-          📲 Install App
-        </button>
+      <div class="install-pill-wrap">
+        <button type="button" class="btn-install" onclick="triggerAppInstall()">📲 Install App</button>
       </div>
+
       <h1 id="auth-app-title">CloakBox</h1>
-      <p class="subtitle">MailChat • Private Messaging • Your Email ID is Kept 100% Hidden from Others</p>
+      <p class="auth-subtitle">
+        MailChat • Private Messaging • Your Email ID is Kept<br />
+        100% Hidden from Others
+      </p>
 
-      <div class="tabs">
-        <button type="button" id="tab-login" class="active" onclick="switchAuthTab('login')">Login</button>
-        <button type="button" id="tab-register" onclick="switchAuthTab('register')">Register</button>
-        <button type="button" id="tab-forgot" onclick="switchAuthTab('forgot')">Forgot Password</button>
+      <div class="auth-tabs">
+        <button type="button" id="tab-login" class="auth-tab active" onclick="switchAuthTab('login')">Login</button>
+        <button type="button" id="tab-register" class="auth-tab" onclick="switchAuthTab('register')">Register</button>
+        <button type="button" id="tab-forgot" class="auth-tab" onclick="switchAuthTab('forgot')">Forgot Password</button>
       </div>
 
-      <!-- Login Form -->
-      <form id="login-form" onsubmit="handleLogin(event)">
-        <input type="email" id="login-email" placeholder="Your Email ID (Private Login)" required />
-        <input type="password" id="login-password" placeholder="Password" required />
-        <button type="submit" class="btn-primary">Login</button>
-        <p class="disclaimer" style="font-size:12px;color:#667781;margin-top:14px;line-height:1.45;">
-          <strong>Disclaimer:</strong> CloakBox (MailChat) is a private messaging platform provided "as is."
-          While your email address is hidden from other users, you are solely responsible for the messages, media, and content you share.
-          Do not use this service for spam, harassment, or unlawful activity. Please avoid sharing sensitive personal, financial, or confidential data.
-        </p>
+      <!-- LOGIN FORM -->
+      <form id="login-form" class="auth-form" onsubmit="handleLogin(event)">
+        <input type="email" id="login-email" placeholder="Registered Email ID" required autocomplete="email" />
+        <input type="password" id="login-password" placeholder="Password" required autocomplete="current-password" />
+        <button type="submit" class="btn-primary">Sign In</button>
       </form>
 
-      <!-- Register Form -->
-      <form id="register-form" class="hidden" onsubmit="handleRegister(event)">
-        <input type="text" id="reg-name" placeholder="Display Name (Visible to others)" required />
-        <input type="email" id="reg-email" placeholder="Your Email ID (Private — never shown to others)" required />
-        <input type="password" id="reg-password" placeholder="Create Password (min 6 chars)" required />
+      <!-- REGISTER FORM -->
+      <form id="register-form" class="auth-form hidden" onsubmit="handleRegister(event)">
+        <input type="text" id="reg-name" placeholder="Public Display Name (visible to others)" required />
+        <input type="email" id="reg-email" placeholder="Private Email ID (100% hidden)" required autocomplete="email" />
+        <input type="password" id="reg-password" placeholder="Create Password (min 6 chars)" required minlength="6" autocomplete="new-password" />
         <button type="submit" class="btn-primary">Create Account</button>
       </form>
 
-      <!-- Forgot Password Form -->
-      <form id="forgot-form" class="hidden" onsubmit="handleForgotPassword(event)">
+      <!-- FORGOT PASSWORD FORM -->
+      <form id="forgot-form" class="auth-form hidden" onsubmit="handleForgotPassword(event)">
         <input type="email" id="forgot-email" placeholder="Enter your registered Email ID" required />
         <button type="submit" class="btn-primary">Send Reset Code</button>
-        <p class="check-spam-note" style="font-size:12px;color:#667781;margin-top:10px;">
-          🕵️‍♀️ For Forgot Password, check your <strong>Spam / Junk</strong> folder as well as your Inbox for the OTP.
-        </p>
+        <p class="auth-hint">🕵️ Check your <strong>Spam / Junk</strong> folder as well as your Inbox for the 6-digit OTP.</p>
       </form>
 
-      <!-- Reset Password Form -->
-      <form id="reset-form" class="hidden" onsubmit="handleResetPassword(event)">
-        <input type="text" id="reset-code" placeholder="Enter 6-digit Reset Code from Email" required />
-        <input type="password" id="reset-new-password" placeholder="New Password (min 6 chars)" required />
+      <!-- RESET PASSWORD OTP FORM -->
+      <form id="reset-form" class="auth-form hidden" onsubmit="handleResetPassword(event)">
+        <input type="text" id="reset-code" placeholder="Enter 6-digit Reset Code from Email" maxlength="6" required />
+        <input type="password" id="reset-new-password" placeholder="New Password (min 6 chars)" minlength="6" required />
         <button type="submit" class="btn-primary">Update Password</button>
       </form>
 
-      <p id="auth-msg" class="status-msg"></p>
+      <div id="auth-msg"></div>
     </div>
   </div>
 
-  <!-- MAIN CHAT APPLICATION -->
+  <!-- ============================================================
+       2. MAIN CHAT APPLICATION SCREEN
+       ============================================================ -->
   <div id="chat-screen" class="app-container hidden">
-    <!-- LEFT SIDEBAR -->
+
+    <!-- LEFT SIDEBAR: PROFILE, STORIES, CHATS & PEOPLE -->
     <aside class="sidebar">
-      <header class="sidebar-header">
+      <div class="sidebar-header">
         <div class="my-profile-trigger" onclick="openMyProfileModal()" title="Edit My Profile">
           <div class="avatar-wrap">
-            <div id="my-avatar-circle" class="avatar-circle">U</div>
-            <span class="status-dot online" title="You are Online"></span>
+            <div id="my-avatar-circle" class="avatar-circle">?</div>
+            <span class="status-dot online"></span>
           </div>
-          <div>
+          <div class="my-profile-meta">
             <strong id="current-user-name">User</strong>
-            <div class="user-sub-online">● Online • 🔒 Email Hidden</div>
+            <small>● Online • 🔒 Email Hidden</small>
           </div>
         </div>
-        <div class="header-actions">
-          <button id="sidebar-install-btn" class="btn-install-sm" title="Install App on Device" onclick="triggerAppInstall()">📲</button>
-          <button id="btn-group" title="New Group" onclick="openGroupModal()">+ Group</button>
-          <button id="btn-admin" class="hidden" title="Admin Panel" onclick="openAdminModal()">Admin</button>
-          <button class="btn-logout" onclick="logout()" title="Logout">Exit</button>
+
+        <div class="sidebar-actions">
+          <button type="button" class="icon-pill-btn" onclick="triggerAppInstall()" title="Install App">📲</button>
+          <button type="button" class="icon-pill-btn" onclick="openGroupModal()" title="New Group">+ Group</button>
+          <button type="button" id="btn-admin" class="icon-pill-btn hidden" onclick="openAdminModal()">Admin</button>
+          <button type="button" class="icon-pill-btn" onclick="logout()">Exit</button>
         </div>
-      </header>
+      </div>
 
       <!-- 24-HOUR STORIES BAR -->
-      <div id="stories-section" class="stories-bar">
-        <div class="story-circle add-story" onclick="openCreateStoryModal()" title="Add 24h Story">
+      <div id="stories-section">
+        <div class="story-circle" onclick="openCreateStoryModal()">
           <div class="ring">+</div>
           <span>My Story</span>
         </div>
-        <div id="stories-list" class="stories-scroll"></div>
+        <div id="stories-list"></div>
       </div>
 
-      <!-- SIDEBAR TABS: CHATS vs PEOPLE -->
-      <div class="sidebar-tabs">
-        <button id="subtab-chats" class="active" onclick="switchSidebarTab('chats')">💬 Chats</button>
-        <button id="subtab-users" onclick="switchSidebarTab('users')">👥 People (<span id="users-count-badge">0</span>)</button>
+      <!-- CHATS / PEOPLE SUBTABS -->
+      <div class="sidebar-subtabs">
+        <button type="button" id="subtab-chats" class="subtab-btn active" onclick="switchSidebarTab('chats')">💬 Chats</button>
+        <button type="button" id="subtab-users" class="subtab-btn" onclick="switchSidebarTab('users')">
+          👥 People (<span id="users-count-badge">0</span>)
+        </button>
       </div>
 
-      <!-- SEARCH STRICTLY BY NAME ONLY -->
-      <div class="search-box">
+      <!-- SEARCH BY NAME -->
+      <div class="search-box-wrap">
         <input
           type="text"
           id="user-search-input"
           placeholder="Search people by Name..."
           oninput="handleSidebarSearch()"
+          autocomplete="off"
         />
-        <div id="search-results" class="search-dropdown hidden"></div>
+        <div id="search-results" class="hidden"></div>
       </div>
 
-      <!-- CHATS & GROUPS LIST -->
-      <div id="room-list" class="room-list"></div>
+      <!-- ACTIVE CONVERSATIONS LIST -->
+      <div id="room-list"></div>
 
-      <!-- PEOPLE DIRECTORY LIST (NAMES ONLY) -->
-      <div id="all-users-list" class="room-list hidden"></div>
+      <!-- REGISTERED PEOPLE DIRECTORY -->
+      <div id="all-users-list" class="hidden"></div>
     </aside>
 
-    <!-- CENTER CHAT WORKSPACE -->
-    <main class="chat-area">
+    <!-- CENTER PANEL: CONVERSATION WINDOW -->
+    <main class="chat-area main-chat">
       <header class="chat-header">
-        <div class="chat-contact-info" onclick="openContactProfileDrawer()" title="Click to view Contact Profile">
+        <div class="chat-header-left">
+          <button type="button" id="btn-mobile-back" onclick="closeMobileChat()" title="Back to Chats">←</button>
           <div class="avatar-wrap">
             <div id="active-room-avatar" class="avatar-circle">?</div>
-            <span id="active-room-dot" class="status-dot hidden"></span>
+            <span id="active-room-dot" class="status-dot offline hidden"></span>
           </div>
-          <div>
-            <h3 id="active-room-title">Select a person or group</h3>
-            <span id="active-room-subtitle" class="privacy-tag">Search by Name or click anyone in Online Now 👉</span>
+          <div class="chat-header-title-wrap">
+            <div id="active-room-title">Select a person or group</div>
+            <div id="active-room-subtitle">Search by Name or click anyone in People / Online Now</div>
           </div>
         </div>
+
         <div class="chat-header-right">
-          <button id="btn-view-profile" class="btn-profile-pill hidden" onclick="openContactProfileDrawer()">Contact Info</button>
-          <button id="btn-toggle-online-panel" class="btn-profile-pill" onclick="toggleRightPresencePanel()" title="Toggle Online Members Side Panel">
-            🟢 Online (<span id="header-online-count">0</span>)
+          <button type="button" id="btn-view-profile" class="icon-pill-btn hidden" onclick="openContactProfileDrawer()">Contact Info</button>
+          <button type="button" class="icon-pill-btn" onclick="toggleRightPresencePanel()">
+            🟢 Online (<span id="header-online-count">1</span>)
           </button>
         </div>
       </header>
 
-      <div id="messages-container" class="messages-container">
+      <div id="typing-indicator" class="hidden"></div>
+
+      <!-- MESSAGES STREAM -->
+      <div id="messages-container">
         <div class="empty-state">
-          🔒 <strong>Privacy Protected:</strong> Email IDs are strictly private. You can search and connect with anyone by their <strong>Name</strong> only, or click any logged-in person in the <strong>🟢 Online Now</strong> panel on the right.
+          🔒 <strong>Privacy Protected:</strong> Email IDs are strictly private. You can search and connect with anyone by their <strong>Name</strong> only, or click any person in <strong>People</strong> / <strong>Online Now</strong>.
         </div>
       </div>
 
-      <!-- TYPING INDICATOR BAR -->
-      <div id="typing-indicator" class="typing-indicator hidden"></div>
-
-      <!-- ACTIVE TAG BANNER -->
-      <div id="active-tag-banner" class="tag-banner hidden">
-        <span>Tagging: <strong id="tagged-person-label"></strong></span>
-        <button type="button" onclick="clearTag()">✕</button>
-      </div>
-
-      <!-- TAG USER PICKER POPUP (NAME ONLY) -->
-      <div id="tag-picker-popup" class="picker-popup hidden">
-        <div class="picker-header">
-          <strong>Tag a Person (Search by Name)</strong>
-          <button type="button" onclick="toggleTagPicker()">✕</button>
+      <!-- MESSAGE INPUT FOOTER -->
+      <footer class="chat-footer">
+        <!-- ACTIVE @TAG BANNER -->
+        <div id="active-tag-banner" class="hidden" style="background:#e7fce3;padding:4px 10px;border-radius:6px;font-size:12px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;">
+          <span>Tagging <strong id="tagged-person-label">@User</strong></span>
+          <button type="button" onclick="clearTag()" style="border:none;background:transparent;cursor:pointer;font-weight:bold;">✕</button>
         </div>
-        <input type="text" id="tag-search-input" placeholder="Search by name..." oninput="searchUsersToTag()" />
-        <div id="tag-search-results" class="mini-list"></div>
-      </div>
 
-      <!-- VIRTUAL GIFTS PICKER POPUP -->
-      <div id="gift-picker-popup" class="picker-popup hidden">
-        <div class="picker-header">
-          <strong>Send a Virtual Gift</strong>
-          <button type="button" onclick="toggleGiftPicker()">✕</button>
+        <!-- GIFT PICKER POPUP -->
+        <div id="gift-picker-popup" class="floating-popup hidden">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px;color:#667781;">Send a Virtual Gift</div>
+          <div class="gift-grid">
+            <div class="gift-item" onclick="sendGift('🎁', 'Mystery Box')">🎁</div>
+            <div class="gift-item" onclick="sendGift('🌹', 'Red Rose')">🌹</div>
+            <div class="gift-item" onclick="sendGift('🎂', 'Birthday Cake')">🎂</div>
+            <div class="gift-item" onclick="sendGift('🏆', 'Gold Trophy')">🏆</div>
+            <div class="gift-item" onclick="sendGift('💎', 'Diamond')">💎</div>
+            <div class="gift-item" onclick="sendGift('☕', 'Coffee Treat')">☕</div>
+            <div class="gift-item" onclick="sendGift('🚀', 'Rocket Boost')">🚀</div>
+            <div class="gift-item" onclick="sendGift('❤️', 'Heart')">❤️</div>
+          </div>
         </div>
-        <div class="gift-grid">
-          <button type="button" class="gift-item" onclick="sendGift('🎁', 'Mystery Gift Box')">🎁<span>Gift Box</span></button>
-          <button type="button" class="gift-item" onclick="sendGift('🎂', 'Celebration Cake')">🎂<span>Cake</span></button>
-          <button type="button" class="gift-item" onclick="sendGift('💐', 'Flower Bouquet')">💐<span>Bouquet</span></button>
-          <button type="button" class="gift-item" onclick="sendGift('🏆', 'Golden Trophy')">🏆<span>Trophy</span></button>
-          <button type="button" class="gift-item" onclick="sendGift('💎', 'Diamond Gem')">💎<span>Diamond</span></button>
-          <button type="button" class="gift-item" onclick="sendGift('☕', 'Coffee Treat')">☕<span>Coffee</span></button>
-        </div>
-      </div>
 
-      <!-- VOICE RECORDING BAR -->
-      <div id="voice-recording-bar" class="voice-bar hidden">
-        <span class="rec-dot"></span>
-        <span id="voice-timer" class="voice-timer">Recording 00:00...</span>
-        <div class="voice-actions">
-          <button type="button" class="btn-cancel-voice" onclick="cancelVoiceRecording()">Cancel</button>
-          <button type="button" class="btn-send-voice" onclick="stopAndSendVoice()">Send Voice ➤</button>
+        <!-- @TAG PICKER POPUP -->
+        <div id="tag-picker-popup" class="floating-popup hidden">
+          <input type="text" id="tag-search-input" placeholder="Search person to @tag..." oninput="searchUsersToTag()" style="width:100%;padding:6px 8px;border:1px solid #d1d7db;border-radius:6px;font-size:12px;margin-bottom:6px;" />
+          <div id="tag-search-results" style="max-height:150px;overflow-y:auto;"></div>
         </div>
-      </div>
 
-      <!-- MESSAGE, VOICE & MEDIA INPUT BAR -->
-      <form id="message-form" class="message-input-bar hidden" onsubmit="sendMessage(event)">
-        <input type="file" id="media-file-input" class="hidden" accept="image/*,video/*,audio/*,.pdf,.zip" onchange="handleMediaUpload(event)" />
-        <button type="button" class="tool-btn" title="Attach Photo, Video or Media" onclick="document.getElementById('media-file-input').click()">📎</button>
-        <button type="button" class="tool-btn" title="Send Virtual Gift" onclick="toggleGiftPicker()">🎁</button>
-        <button type="button" class="tool-btn" title="Tag Person" onclick="toggleTagPicker()">@</button>
-        <input type="text" id="message-input" placeholder="Type a message..." autocomplete="off" oninput="handleTypingInput()" />
-        <button type="button" id="btn-mic" class="tool-btn mic-btn" title="Record Voice Message" onclick="startVoiceRecording()">🎤</button>
-        <button type="submit" class="btn-primary">➤</button>
-      </form>
+        <!-- VOICE RECORDING BAR -->
+        <div id="voice-recording-bar" class="hidden">
+          <span id="voice-timer" style="color:#d93025;font-weight:700;font-size:13px;">Recording 00:00...</span>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn-secondary" onclick="cancelVoiceRecording()">Cancel</button>
+            <button type="button" class="btn-primary" onclick="stopAndSendVoice()">Send Voice</button>
+          </div>
+        </div>
+
+        <!-- TEXT & ATTACHMENT FORM -->
+        <form id="message-form" class="hidden" onsubmit="sendMessage(event)">
+          <input type="file" id="media-file-input" class="hidden" onchange="handleMediaUpload(event)" />
+          <button type="button" class="tool-icon-btn" onclick="document.getElementById('media-file-input').click()" title="Attach Photo, Video or File">📎</button>
+          <button type="button" class="tool-icon-btn" onclick="toggleGiftPicker()" title="Send Virtual Gift">🎁</button>
+          <button type="button" class="tool-icon-btn" onclick="toggleTagPicker()" title="Tag a Person">@</button>
+
+          <input
+            type="text"
+            id="message-input"
+            placeholder="Type a message..."
+            oninput="handleTypingInput()"
+            autocomplete="off"
+          />
+
+          <button type="button" class="tool-icon-btn" onclick="startVoiceRecording()" title="Record Voice Note">🎤</button>
+          <button type="submit" class="send-btn" title="Send">➤</button>
+        </form>
+      </footer>
     </main>
 
-    <!-- RIGHT SIDE PANEL: LIVE LOGGED-IN / ONLINE USERS LIST (NAMES ONLY) -->
-    <aside id="right-presence-panel" class="presence-sidebar">
-      <div class="presence-header">
+    <!-- RIGHT PANEL: LIVE ONLINE / OFFLINE PRESENCE -->
+    <aside id="right-presence-panel" class="right-panel">
+      <div class="presence-header" style="display:flex;justify-content:space-between;align-items:center;">
         <div>
-          <strong>🟢 Online Now (<span id="online-panel-count">0</span>)</strong>
-          <div class="presence-sub">Logged-in users live</div>
+          <strong style="font-size:13px;">🟢 Online Now (<span id="online-panel-count">0</span>)</strong>
+          <div style="font-size:11px;color:#667781;">Tap anyone to chat privately</div>
         </div>
+        <button type="button" class="icon-pill-btn" onclick="toggleRightPresencePanel()" title="Close Panel">✕</button>
       </div>
+      <div id="online-now-list"></div>
 
-      <div id="online-now-list" class="presence-list"></div>
-
-      <div class="presence-divider">
-        <span>⚪ Offline (<span id="offline-panel-count">0</span>)</span>
-      </div>
-
-      <div id="offline-now-list" class="presence-list offline-section"></div>
-    </aside>
-
-    <!-- RIGHT SLIDE-OUT PROFILE DRAWER (NO OTHER USER EMAIL SHOWN) -->
-    <aside id="contact-profile-drawer" class="profile-drawer hidden">
-      <div class="drawer-header">
-        <button onclick="closeContactProfileDrawer()">✕</button>
-        <strong>Contact Info</strong>
-      </div>
-      <div class="drawer-body">
-        <div id="drawer-avatar" class="drawer-avatar">A</div>
-        <h2 id="drawer-name">Contact Name</h2>
-        <div id="drawer-status-badge" class="drawer-status-pill">● Online</div>
-        <div class="drawer-card">
-          <small>About</small>
-          <p id="drawer-about">Hey there! I am using CloakBox.</p>
-        </div>
-        <div class="drawer-privacy-note">
-          🔒 Email address is hidden for user privacy.
-        </div>
-      </div>
+      <div class="presence-section-title">Offline (<span id="offline-panel-count">0</span>)</div>
+      <div id="offline-now-list"></div>
     </aside>
   </div>
 
-  <!-- LIVE LOGIN TOAST NOTIFICATION -->
-  <div id="presence-toast" class="presence-toast hidden"></div>
+  <!-- ============================================================
+       3. MODALS, DRAWERS & TOASTS
+       ============================================================ -->
 
-  <!-- INSTALL APP GUIDE MODAL -->
-  <div id="install-guide-modal" class="modal hidden">
-    <div class="modal-content">
-      <h3>📲 Install App on Your Device</h3>
-      <p style="font-size:13px;color:#54656f;margin-bottom:14px;">
-        Install this messaging app directly onto your home screen or desktop for full-screen standalone access:
-      </p>
-      <div class="install-step-box">
-        <strong>Android (Chrome / Edge):</strong>
-        <p>Tap the <strong>⋮ Menu</strong> in the top-right corner and select <strong>"Install app"</strong> or <strong>"Add to Home screen"</strong>.</p>
-      </div>
-      <div class="install-step-box">
-        <strong>iPhone / iPad (Safari):</strong>
-        <p>Tap the <strong>Share (⬆️)</strong> button at the bottom of Safari and tap <strong>"Add to Home Screen"</strong>.</p>
-      </div>
-      <div class="install-step-box">
-        <strong>Windows / Mac (Chrome / Edge):</strong>
-        <p>Click the <strong>Install icon (⊕)</strong> inside the browser address bar at the top right.</p>
-      </div>
-      <div class="modal-actions">
-        <button class="btn-primary" onclick="closeInstallGuideModal()">Got It</button>
-      </div>
+  <!-- CONTACT PROFILE DRAWER -->
+  <div id="contact-profile-drawer" class="hidden">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <strong>Contact Info</strong>
+      <button type="button" class="icon-pill-btn" onclick="closeContactProfileDrawer()">✕</button>
+    </div>
+    <div style="text-align:center;padding:12px 0;">
+      <div id="drawer-avatar" class="avatar-circle" style="width:76px;height:76px;font-size:28px;margin:0 auto 10px;">?</div>
+      <h3 id="drawer-name" style="margin-bottom:4px;">Contact</h3>
+      <span id="drawer-status-badge" style="font-size:12px;color:#00a884;font-weight:600;">Offline</span>
+    </div>
+    <div style="background:#f0f2f5;padding:12px;border-radius:8px;">
+      <div style="font-size:11px;color:#667781;margin-bottom:4px;">ABOUT</div>
+      <div id="drawer-about" style="font-size:13px;">Hey there! I am using CloakBox.</div>
+    </div>
+    <div style="background:#e7fce3;padding:10px 12px;border-radius:8px;font-size:12px;color:#008069;">
+      🔒 Email ID is hidden for user privacy.
     </div>
   </div>
 
-  <!-- EDIT MY PROFILE MODAL (ONLY YOU SEE YOUR OWN EMAIL) -->
-  <div id="my-profile-modal" class="modal hidden">
-    <div class="modal-content">
-      <h3>My Profile</h3>
-      <div class="profile-preview-row">
-        <div id="edit-avatar-preview" class="drawer-avatar" style="width:72px;height:72px;font-size:28px;">U</div>
-        <div style="flex:1;">
-          <label>Upload Profile Photo</label>
-          <input type="file" id="profile-avatar-file" accept="image/*" onchange="uploadMyAvatar(event)" />
-        </div>
+  <!-- MY PROFILE MODAL -->
+  <div id="my-profile-modal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>Edit My Profile</h3>
+      <div style="text-align:center;">
+        <div id="edit-avatar-preview" class="avatar-circle" style="width:72px;height:72px;font-size:26px;margin:0 auto 8px;">?</div>
+        <input type="file" id="my-avatar-file" accept="image/*" class="hidden" onchange="uploadMyAvatar(event)" />
+        <button type="button" class="btn-secondary" onclick="document.getElementById('my-avatar-file').click()">Change Photo</button>
       </div>
-      <label>Display Name (Visible to others)</label>
-      <input type="text" id="edit-profile-name" />
-
-      <label>My Private Email ID (Only visible to you)</label>
+      <label style="font-size:12px;font-weight:600;">Public Display Name</label>
+      <input type="text" id="edit-profile-name" placeholder="Your Display Name" />
+      <label style="font-size:12px;font-weight:600;">Private Email ID (Only visible to you)</label>
       <input type="email" id="edit-profile-email" disabled style="background:#f0f2f5;color:#667781;" />
-
-      <label>About Status</label>
+      <label style="font-size:12px;font-weight:600;">About Status</label>
       <input type="text" id="edit-profile-about" placeholder="Hey there! I am using CloakBox." />
-
       <div class="modal-actions">
-        <button class="btn-secondary" onclick="closeMyProfileModal()">Cancel</button>
-        <button class="btn-primary" onclick="saveMyProfile()">Save Profile</button>
+        <button type="button" class="btn-secondary" onclick="closeMyProfileModal()">Cancel</button>
+        <button type="button" class="btn-primary" onclick="saveMyProfile()">Save Changes</button>
       </div>
     </div>
   </div>
 
   <!-- CREATE STORY MODAL -->
-  <div id="create-story-modal" class="modal hidden">
-    <div class="modal-content">
+  <div id="create-story-modal" class="modal-overlay hidden">
+    <div class="modal-card">
       <h3>Post a 24-Hour Story</h3>
-      <label>Upload Photo or Video (Optional)</label>
+      <input type="text" id="story-caption-input" placeholder="Write a status caption..." />
+      <label style="font-size:12px;font-weight:600;">Optional Photo or Video</label>
       <input type="file" id="story-file-input" accept="image/*,video/*" />
-
-      <label>Story Caption / Text</label>
-      <input type="text" id="story-caption-input" placeholder="Write something for your story..." />
-
-      <label>Card Background Color (for Text Stories)</label>
-      <input type="color" id="story-bg-color" value="#008069" />
-
-      <label>Story Viewer Permission</label>
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <label style="font-size:12px;font-weight:600;">Background Color</label>
+        <input type="color" id="story-bg-color" value="#008069" />
+      </div>
+      <label style="font-size:12px;font-weight:600;">Who can see this story?</label>
       <select id="story-privacy-select" onchange="toggleCustomStoryPermissions()">
-        <option value="all">Everyone (All Registered Users)</option>
-        <option value="contacts">My Chat Contacts Only</option>
-        <option value="selected">Selected People Only (Search by Name)</option>
+        <option value="all">Everyone on CloakBox</option>
+        <option value="selected">Selected People Only</option>
       </select>
-
       <div id="story-selected-users-box" class="hidden">
-        <input type="text" id="story-perm-search" placeholder="Search by name..." oninput="searchStoryPermissionUsers()" />
-        <div id="story-perm-results" class="mini-list"></div>
-        <div class="selected-label">Allowed Viewers: <span id="story-allowed-display">None</span></div>
+        <input type="text" id="story-perm-search" placeholder="Search people to allow..." oninput="searchStoryPermissionUsers()" />
+        <div style="font-size:12px;margin:6px 0;color:#008069;">Allowed: <strong id="story-allowed-display">None</strong></div>
+        <div id="story-perm-results" style="max-height:130px;overflow-y:auto;border:1px solid #e9edef;border-radius:6px;"></div>
       </div>
-
       <div class="modal-actions">
-        <button class="btn-secondary" onclick="closeCreateStoryModal()">Cancel</button>
-        <button class="btn-primary" onclick="publishStory()">Share Story</button>
+        <button type="button" class="btn-secondary" onclick="closeCreateStoryModal()">Cancel</button>
+        <button type="button" class="btn-primary" onclick="publishStory()">Publish Story</button>
       </div>
     </div>
   </div>
 
-  <!-- STORY VIEWER MODAL -->
-  <div id="view-story-modal" class="modal hidden" onclick="closeViewStoryModal(event)">
-    <div class="story-viewer-card" id="story-viewer-card">
-      <div class="story-viewer-header">
+  <!-- VIEW STORY MODAL -->
+  <div id="view-story-modal" class="modal-overlay hidden" onclick="closeViewStoryModal(event)">
+    <div id="story-viewer-card" class="modal-card" style="color:#ffffff;min-height:360px;justify-content:space-between;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
         <div>
-          <strong id="story-viewer-author"></strong>
-          <div id="story-viewer-meta" class="story-meta"></div>
+          <strong id="story-viewer-author">Author</strong>
+          <div id="story-viewer-meta" style="font-size:11px;opacity:0.85;">Just now</div>
         </div>
-        <div>
-          <button id="btn-delete-story" class="hidden btn-danger-sm" onclick="deleteCurrentStory()">Delete</button>
-          <button class="btn-close-story" onclick="forceCloseStoryModal()">✕</button>
+        <div style="display:flex;gap:6px;">
+          <button type="button" id="btn-delete-story" class="icon-pill-btn hidden" onclick="deleteCurrentStory()">🗑 Delete</button>
+          <button type="button" class="icon-pill-btn" onclick="forceCloseStoryModal()">✕</button>
         </div>
       </div>
-      <div id="story-viewer-body" class="story-viewer-body"></div>
-      <div id="story-viewer-caption" class="story-viewer-caption"></div>
+      <div id="story-viewer-body" style="text-align:center;margin:auto 0;"></div>
+      <div id="story-viewer-caption" style="text-align:center;font-size:14px;font-weight:600;"></div>
     </div>
   </div>
 
-  <!-- CREATE GROUP MODAL (SEARCH BY NAME ONLY) -->
-  <div id="group-modal" class="modal hidden">
-    <div class="modal-content">
-      <h3>Create New Group</h3>
+  <!-- CREATE GROUP MODAL -->
+  <div id="group-modal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>Create Private Group</h3>
       <input type="text" id="group-name-input" placeholder="Group Name" />
-      <input type="text" id="group-user-search" placeholder="Search people by Name..." oninput="searchGroupUsers()" />
-      <div id="group-search-results" class="mini-list"></div>
-      <div class="selected-label">Selected Members: <span id="selected-members-display">None</span></div>
+      <input type="text" id="group-user-search" placeholder="Search people by Name to add..." oninput="searchGroupUsers()" />
+      <div style="font-size:12px;color:#008069;">Selected: <strong id="selected-members-display">None</strong></div>
+      <div id="group-search-results" style="max-height:160px;overflow-y:auto;border:1px solid #e9edef;border-radius:6px;"></div>
       <div class="modal-actions">
-        <button class="btn-secondary" onclick="closeGroupModal()">Cancel</button>
-        <button class="btn-primary" onclick="createGroup()">Create Group</button>
+        <button type="button" class="btn-secondary" onclick="closeGroupModal()">Cancel</button>
+        <button type="button" class="btn-primary" onclick="createGroup()">Create Group</button>
       </div>
     </div>
   </div>
 
-  <!-- ADMIN MODAL -->
-  <div id="admin-modal" class="modal hidden">
-    <div class="modal-content">
-      <h3>Admin Website & Story Controls</h3>
-      <label>Application Name</label>
-      <input type="text" id="admin-app-name" />
-
-      <label>Primary Theme Color</label>
-      <input type="color" id="admin-primary-color" />
-
-      <label>Chat Wallpaper Background Color</label>
-      <input type="color" id="admin-bg-color" />
-
-      <label>Sidebar Background Color</label>
-      <input type="color" id="admin-sidebar-color" />
-
-      <label class="checkbox-row">
-        <input type="checkbox" id="admin-stories-enabled" />
-        Enable Stories Feature Globally
+  <!-- ADMIN SETTINGS MODAL -->
+  <div id="admin-modal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>Admin Theme & Permissions</h3>
+      <label style="font-size:12px;font-weight:600;">App Name</label>
+      <input type="text" id="admin-app-name" value="CloakBox" />
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+        <div>
+          <label style="font-size:11px;">Primary</label>
+          <input type="color" id="admin-primary-color" value="#008069" style="width:100%;" />
+        </div>
+        <div>
+          <label style="font-size:11px;">Chat BG</label>
+          <input type="color" id="admin-bg-color" value="#efeae2" style="width:100%;" />
+        </div>
+        <div>
+          <label style="font-size:11px;">Sidebar</label>
+          <input type="color" id="admin-sidebar-color" value="#ffffff" style="width:100%;" />
+        </div>
+      </div>
+      <label style="font-size:13px;display:flex;align-items:center;gap:8px;">
+        <input type="checkbox" id="admin-stories-enabled" checked /> Enable 24-Hour Stories
       </label>
-
-      <h4>User Story Permissions & Status</h4>
-      <div id="admin-users-list" class="mini-list"></div>
-
+      <div style="font-size:12px;font-weight:700;margin-top:4px;">User Story Permissions</div>
+      <div id="admin-users-list" style="max-height:150px;overflow-y:auto;border:1px solid #e9edef;border-radius:6px;"></div>
       <div class="modal-actions">
-        <button class="btn-secondary" onclick="closeAdminModal()">Close</button>
-        <button class="btn-primary" onclick="saveAdminSettings()">Save All Admin Settings</button>
+        <button type="button" class="btn-secondary" onclick="closeAdminModal()">Close</button>
+        <button type="button" class="btn-primary" onclick="saveAdminSettings()">Save Settings</button>
       </div>
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <!-- PWA INSTALL GUIDE MODAL -->
+  <div id="install-guide-modal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3>📲 Install CloakBox App</h3>
+      <p style="font-size:13px;color:#667781;line-height:1.5;">
+        <strong>Android (Chrome):</strong> Tap the <strong>⋮</strong> menu in the top-right corner and select <strong>Add to Home screen</strong> or <strong>Install app</strong>.<br /><br />
+        <strong>iPhone (Safari):</strong> Tap the <strong>Share</strong> icon and choose <strong>Add to Home Screen</strong>.
+      </p>
+      <div class="modal-actions">
+        <button type="button" class="btn-primary" onclick="closeInstallGuideModal()">Got it</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- LIVE PRESENCE TOAST -->
+  <div id="presence-toast" class="hidden"></div>
+
+  <!-- SOCKET.IO CLIENT (Gracefully ignored if unavailable on serverless) + APP LOGIC -->
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/app.js"></script>
+  <script>
+    // Ensure right presence panel starts collapsed on mobile phones so sidebar is full-width
+    if (window.innerWidth <= 768) {
+      document.getElementById('right-presence-panel')?.classList.add('hidden');
+    }
+  </script>
 </body>
 </html>
