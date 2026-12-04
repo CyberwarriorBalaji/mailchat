@@ -14,6 +14,9 @@ const rateLimit = require('express-rate-limit');
 const multer = require('multer');
 
 const app = express();
+// Required for Vercel / reverse proxies so express-rate-limit reads X-Forwarded-For cleanly
+app.set('trust proxy', 1);
+
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
 
@@ -26,9 +29,13 @@ if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
   console.error('\n[ERROR] Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in .env / Environment Variables!\n');
 }
 
-const supabase = createClient(SUPABASE_URL || 'https://placeholder.supabase.co', SUPABASE_SERVICE_ROLE_KEY || 'placeholder', {
-  auth: { persistSession: false }
-});
+const supabase = createClient(
+  SUPABASE_URL || 'https://placeholder.supabase.co',
+  SUPABASE_SERVICE_ROLE_KEY || 'placeholder',
+  {
+    auth: { persistSession: false }
+  }
+);
 
 const STORAGE_BUCKET = 'mailchat-media';
 
@@ -77,15 +84,17 @@ const upload = multer({
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 50,
+  standardHeaders: true,
+  legacyHeaders: false,
   message: { error: 'Too many requests. Please try again in 15 minutes.' }
 });
 
 const hasSmtp = Boolean(process.env.SMTP_USER && process.env.SMTP_PASS);
 const mailer = hasSmtp
   ? nodemailer.createTransport({
-      host: process.env.SMTP_HOST || 'smtp-relay.brevo.com',
-      port: Number(process.env.SMTP_PORT) || 587,
-      secure: Number(process.env.SMTP_PORT || 587) === 465,
+      host: process.env.SMTP_HOST || 'smtp.gmail.com',
+      port: Number(process.env.SMTP_PORT) || 465,
+      secure: Number(process.env.SMTP_PORT || 465) === 465,
       auth: {
         user: process.env.SMTP_USER,
         pass: process.env.SMTP_PASS
@@ -939,8 +948,12 @@ io.on('connection', (socket) => {
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`\nServer running on http://localhost:${PORT}`);
-  console.log(`Database Backend: SUPABASE POSTGRESQL + SUPABASE CLOUD STORAGE`);
-  console.log(`SMTP Email Mode: ${hasSmtp ? 'ACTIVE (Sending real emails)' : 'CONSOLE FALLBACK (Configure SMTP in .env)'}\n`);
-});
+if (process.env.VERCEL !== '1') {
+  server.listen(PORT, () => {
+    console.log(`\nServer running on http://localhost:${PORT}`);
+    console.log(`Database Backend: SUPABASE POSTGRESQL + SUPABASE CLOUD STORAGE`);
+    console.log(`SMTP Email Mode: ${hasSmtp ? 'ACTIVE (Sending real emails)' : 'CONSOLE FALLBACK (Configure SMTP in .env)'}\n`);
+  });
+}
+
+module.exports = app;
