@@ -199,22 +199,21 @@ if (require.main === module) {
 
         if (!roomId) return;
 
+        const insertRow = {
+          room_id: String(roomId),
+          sender_id: socket.user.id,
+          sender_name: userName,
+          content,
+          msg_type: msgType
+        };
+        if (mediaUrl) insertRow.media_url = mediaUrl;
+        if (giftData) insertRow.gift_data = giftData;
+        if (taggedUserId) insertRow.tagged_user_id = taggedUserId;
+        if (taggedUserName) insertRow.tagged_user_name = taggedUserName;
+
         const { data: msg, error } = await supabase
           .from('messages')
-          .insert([
-            {
-              room_id: String(roomId),
-              sender_id: socket.user.id,
-              sender_name: userName,
-              content,
-              msg_type: msgType,
-              media_url: mediaUrl,
-              gift_data: giftData,
-              tagged_user_id: taggedUserId,
-              tagged_user_name: taggedUserName,
-              timestamp: Date.now()
-            }
-          ])
+          .insert([insertRow])
           .select()
           .single();
 
@@ -565,7 +564,7 @@ app.put('/api/profile', authMiddleware, async (req, res) => {
   }
 });
 
-// --- ROOMS & MESSAGING ---
+// --- ROOMS & MESSAGING (Schema-Safe: No 'timestamp' column required) ---
 app.get('/api/rooms', authMiddleware, async (req, res) => {
   try {
     const supabase = getSupabase();
@@ -603,12 +602,13 @@ app.get('/api/rooms', authMiddleware, async (req, res) => {
       (rooms || []).map(async (r) => {
         const { data: lastMsgs } = await supabase
           .from('messages')
-          .select('content, msg_type, timestamp')
+          .select('*')
           .eq('room_id', r.id)
-          .order('timestamp', { ascending: false })
+          .order('id', { ascending: false })
           .limit(1);
 
         const last = lastMsgs && lastMsgs[0] ? lastMsgs[0] : null;
+        const lastTs = last?.created_at ? new Date(last.created_at).getTime() : last?.id || 0;
 
         if (r.is_group) {
           return {
@@ -616,7 +616,7 @@ app.get('/api/rooms', authMiddleware, async (req, res) => {
             displayName: r.name || 'Group Chat',
             lastMsg: last?.content || '',
             lastMsgType: last?.msg_type || 'text',
-            lastTimestamp: last?.timestamp || 0
+            lastTimestamp: lastTs
           };
         }
 
@@ -635,7 +635,7 @@ app.get('/api/rooms', authMiddleware, async (req, res) => {
           isOnline: other ? isUserOnline(other.id, other.last_seen) : false,
           lastMsg: last?.content || '',
           lastMsgType: last?.msg_type || 'text',
-          lastTimestamp: last?.timestamp || 0
+          lastTimestamp: lastTs
         };
       })
     );
@@ -730,7 +730,7 @@ app.get('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
       .from('messages')
       .select('*')
       .eq('room_id', roomId)
-      .order('timestamp', { ascending: true })
+      .order('id', { ascending: true })
       .limit(200);
 
     if (error) return res.status(400).json({ error: error.message });
@@ -753,22 +753,21 @@ app.post('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
       taggedUserName = null
     } = req.body || {};
 
+    const insertRow = {
+      room_id: String(roomId),
+      sender_id: req.user.id,
+      sender_name: req.user.name,
+      content,
+      msg_type: msgType
+    };
+    if (mediaUrl) insertRow.media_url = mediaUrl;
+    if (giftData) insertRow.gift_data = giftData;
+    if (taggedUserId) insertRow.tagged_user_id = taggedUserId;
+    if (taggedUserName) insertRow.tagged_user_name = taggedUserName;
+
     const { data: msg, error } = await supabase
       .from('messages')
-      .insert([
-        {
-          room_id: String(roomId),
-          sender_id: req.user.id,
-          sender_name: req.user.name,
-          content,
-          msg_type: msgType,
-          media_url: mediaUrl,
-          gift_data: giftData,
-          tagged_user_id: taggedUserId,
-          tagged_user_name: taggedUserName,
-          timestamp: Date.now()
-        }
-      ])
+      .insert([insertRow])
       .select()
       .single();
 
