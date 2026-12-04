@@ -1,7 +1,6 @@
 {
-  "name": "mailchat-supabase",
-  "version": "11.0.0",
-  "description": "MailChat with Permanent Supabase PostgreSQL Database & Supabase Cloud Storage, Strict Email Privacy (Search & Display by Name Only), Live Presence & PWA",
+  "name": "cloakbox",
+  "version": "1.0.0",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
