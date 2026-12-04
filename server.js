@@ -8,7 +8,6 @@ const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const nodemailer = require('nodemailer');
 const rateLimit = require('express-rate-limit');
-const { Server } = require('socket.io');
 const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
@@ -23,15 +22,11 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const STORAGE_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || 'cloakbox-media';
 
-if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-  console.error('CRITICAL: Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment variables.');
-}
-
 const supabase = createClient(SUPABASE_URL || '', SUPABASE_SERVICE_ROLE_KEY || '', {
   auth: { persistSession: false }
 });
 
-// --- SMTP / GMAIL MAILER CONFIGURATION (Supports both SMTP_* and GMAIL_* env vars) ---
+// --- SMTP / GMAIL MAILER CONFIGURATION ---
 const smtpUser = (process.env.SMTP_USER || process.env.GMAIL_USER || '').trim();
 const smtpPass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
 const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
@@ -46,9 +41,9 @@ const mailer = hasSmtp
       port: smtpPort,
       secure: smtpPort === 465,
       requireTLS: smtpPort !== 465,
-      connectionTimeout: 10000,
-      greetingTimeout: 10000,
-      socketTimeout: 15000,
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 10000,
       auth: {
         user: smtpUser,
         pass: smtpPass
@@ -64,7 +59,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 30,
+  max: 50,
   standardHeaders: true,
   legacyHeaders: false,
   validate: { xForwardedForHeader: false },
@@ -73,7 +68,7 @@ const authLimiter = rateLimit({
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 20 * 1024 * 1024 } // 20 MB
+  limits: { fileSize: 20 * 1024 * 1024 }
 });
 
 // --- AUTH MIDDLEWARE ---
@@ -86,8 +81,7 @@ function authMiddleware(req, res, next) {
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    req.user = decoded;
+    req.user = jwt.verify(token, JWT_SECRET);
     next();
   } catch (err) {
     return res.status(401).json({ error: 'Session expired. Please log in again.' });
@@ -101,126 +95,135 @@ function adminMiddleware(req, res, next) {
   next();
 }
 
-// --- IN-MEMORY ONLINE PRESENCE TRACKER ---
-const onlineSockets = new Map(); // userId -> Set(socketId)
+// --- PRESENCE & SAFE SOCKET.IO STUB FOR VERCEL SERVERLESS ---
+const onlineSockets = new Map();
 
 function getOnlineUserIds() {
   return Array.from(onlineSockets.keys());
 }
 
-function isUserOnline(userId) {
+function isUserOnline(userId, lastSeen) {
   const set = onlineSockets.get(String(userId));
-  return Boolean(set && set.size > 0);
+  if (set && set.size > 0) return true;
+  if (lastSeen && Date.now() - Number(lastSeen) < 60 * 1000) return true;
+  return false;
 }
 
-// --- SOCKET.IO REAL-TIME ENGINE ---
-const io = new Server(server, {
-  cors: { origin: '*', methods: ['GET', 'POST'] }
-});
+let io = {
+  emit: () => {},
+  to: () => ({ emit: () => {} })
+};
 
-io.use((socket, next) => {
-  const token = socket.handshake.auth?.token;
-  if (!token) return next(new Error('Unauthorized'));
-  try {
-    socket.user = jwt.verify(token, JWT_SECRET);
-    next();
-  } catch (err) {
-    next(new Error('Invalid token'));
-  }
-});
-
-io.on('connection', async (socket) => {
-  const userId = String(socket.user.id);
-  const userName = socket.user.name;
-
-  if (!onlineSockets.has(userId)) {
-    onlineSockets.set(userId, new Set());
-  }
-  onlineSockets.get(userId).add(socket.id);
-
-  await supabase.from('users').update({ last_seen: Date.now() }).eq('id', userId);
-
-  socket.emit('online_users_sync', getOnlineUserIds());
-  io.emit('user_presence_changed', {
-    userId: socket.user.id,
-    userName,
-    isOnline: true,
-    onlineUserIds: getOnlineUserIds()
+if (require.main === module) {
+  const { Server } = require('socket.io');
+  io = new Server(server, {
+    cors: { origin: '*', methods: ['GET', 'POST'] }
   });
 
-  socket.on('join_room', (roomId) => {
-    if (roomId) socket.join(String(roomId));
+  io.use((socket, next) => {
+    const token = socket.handshake.auth?.token;
+    if (!token) return next(new Error('Unauthorized'));
+    try {
+      socket.user = jwt.verify(token, JWT_SECRET);
+      next();
+    } catch (err) {
+      next(new Error('Invalid token'));
+    }
   });
 
-  socket.on('typing_status', ({ roomId, isTyping }) => {
-    if (!roomId) return;
-    socket.to(String(roomId)).emit('user_typing', {
-      roomId: String(roomId),
+  io.on('connection', async (socket) => {
+    const userId = String(socket.user.id);
+    const userName = socket.user.name;
+
+    if (!onlineSockets.has(userId)) {
+      onlineSockets.set(userId, new Set());
+    }
+    onlineSockets.get(userId).add(socket.id);
+
+    await supabase.from('users').update({ last_seen: Date.now() }).eq('id', userId);
+
+    socket.emit('online_users_sync', getOnlineUserIds());
+    io.emit('user_presence_changed', {
       userId: socket.user.id,
       userName,
-      isTyping: Boolean(isTyping)
+      isOnline: true,
+      onlineUserIds: getOnlineUserIds()
+    });
+
+    socket.on('join_room', (roomId) => {
+      if (roomId) socket.join(String(roomId));
+    });
+
+    socket.on('typing_status', ({ roomId, isTyping }) => {
+      if (!roomId) return;
+      socket.to(String(roomId)).emit('user_typing', {
+        roomId: String(roomId),
+        userId: socket.user.id,
+        userName,
+        isTyping: Boolean(isTyping)
+      });
+    });
+
+    socket.on('send_message', async (payload) => {
+      try {
+        const {
+          roomId,
+          content = '',
+          msgType = 'text',
+          mediaUrl = null,
+          giftData = null,
+          taggedUserId = null,
+          taggedUserName = null
+        } = payload || {};
+
+        if (!roomId) return;
+
+        const { data: msg, error } = await supabase
+          .from('messages')
+          .insert([
+            {
+              room_id: String(roomId),
+              sender_id: socket.user.id,
+              sender_name: userName,
+              content,
+              msg_type: msgType,
+              media_url: mediaUrl,
+              gift_data: giftData,
+              tagged_user_id: taggedUserId,
+              tagged_user_name: taggedUserName,
+              timestamp: Date.now()
+            }
+          ])
+          .select()
+          .single();
+
+        if (!error && msg) {
+          io.to(String(roomId)).emit('receive_message', msg);
+          io.emit('refresh_rooms');
+        }
+      } catch (err) {
+        console.error('Socket send_message error:', err.message);
+      }
+    });
+
+    socket.on('disconnect', async () => {
+      const set = onlineSockets.get(userId);
+      if (set) {
+        set.delete(socket.id);
+        if (set.size === 0) {
+          onlineSockets.delete(userId);
+          await supabase.from('users').update({ last_seen: Date.now() }).eq('id', userId);
+          io.emit('user_presence_changed', {
+            userId: socket.user.id,
+            userName,
+            isOnline: false,
+            onlineUserIds: getOnlineUserIds()
+          });
+        }
+      }
     });
   });
-
-  socket.on('send_message', async (payload) => {
-    try {
-      const {
-        roomId,
-        content = '',
-        msgType = 'text',
-        mediaUrl = null,
-        giftData = null,
-        taggedUserId = null,
-        taggedUserName = null
-      } = payload || {};
-
-      if (!roomId) return;
-
-      const { data: msg, error } = await supabase
-        .from('messages')
-        .insert([
-          {
-            room_id: String(roomId),
-            sender_id: socket.user.id,
-            sender_name: userName,
-            content,
-            msg_type: msgType,
-            media_url: mediaUrl,
-            gift_data: giftData,
-            tagged_user_id: taggedUserId,
-            tagged_user_name: taggedUserName,
-            timestamp: Date.now()
-          }
-        ])
-        .select()
-        .single();
-
-      if (!error && msg) {
-        io.to(String(roomId)).emit('receive_message', msg);
-        io.emit('refresh_rooms');
-      }
-    } catch (err) {
-      console.error('Socket send_message error:', err.message);
-    }
-  });
-
-  socket.on('disconnect', async () => {
-    const set = onlineSockets.get(userId);
-    if (set) {
-      set.delete(socket.id);
-      if (set.size === 0) {
-        onlineSockets.delete(userId);
-        await supabase.from('users').update({ last_seen: Date.now() }).eq('id', userId);
-        io.emit('user_presence_changed', {
-          userId: socket.user.id,
-          userName,
-          isOnline: false,
-          onlineUserIds: getOnlineUserIds()
-        });
-      }
-    }
-  });
-});
+}
 
 // ============================================================
 // REST API ROUTES
@@ -344,7 +347,7 @@ app.post('/api/forgot-password', authLimiter, async (req, res) => {
     }
 
     const code = String(Math.floor(100000 + Math.random() * 900000));
-    const expires = Date.now() + 15 * 60 * 1000; // 15 mins
+    const expires = Date.now() + 15 * 60 * 1000;
 
     const { error: updateErr } = await supabase
       .from('users')
@@ -428,6 +431,8 @@ app.post('/api/reset-password', authLimiter, async (req, res) => {
 // --- USERS DIRECTORY & SEARCH (STRICTLY NO EMAIL EXPOSED) ---
 app.get('/api/users', authMiddleware, async (req, res) => {
   try {
+    await supabase.from('users').update({ last_seen: Date.now() }).eq('id', req.user.id);
+
     const q = (req.query.q || '').trim();
     let query = supabase
       .from('users')
@@ -444,7 +449,7 @@ app.get('/api/users', authMiddleware, async (req, res) => {
 
     const enriched = (data || []).map((u) => ({
       ...u,
-      isOnline: isUserOnline(u.id)
+      isOnline: isUserOnline(u.id, u.last_seen)
     }));
 
     res.json(enriched);
@@ -470,7 +475,7 @@ app.get('/api/users/search', authMiddleware, async (req, res) => {
     res.json(
       (data || []).map((u) => ({
         ...u,
-        isOnline: isUserOnline(u.id)
+        isOnline: isUserOnline(u.id, u.last_seen)
       }))
     );
   } catch (err) {
@@ -569,7 +574,7 @@ app.get('/api/rooms', authMiddleware, async (req, res) => {
           otherAvatar: other?.avatar_url || null,
           otherAbout: other?.about || '',
           otherLastSeen: other?.last_seen || null,
-          isOnline: other ? isUserOnline(other.id) : false,
+          isOnline: other ? isUserOnline(other.id, other.last_seen) : false,
           lastMsg: last?.content || '',
           lastMsgType: last?.msg_type || 'text',
           lastTimestamp: last?.timestamp || 0
@@ -622,7 +627,7 @@ app.post('/api/rooms/private', authMiddleware, async (req, res) => {
       otherAvatar: targetUser.avatar_url || null,
       otherAbout: targetUser.about || '',
       otherLastSeen: targetUser.last_seen || null,
-      isOnline: isUserOnline(targetUser.id)
+      isOnline: isUserOnline(targetUser.id, targetUser.last_seen)
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -674,7 +679,6 @@ app.get('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
   }
 });
 
-// HTTP POST endpoint for sending messages (enables messaging on Vercel serverless)
 app.post('/api/rooms/:roomId/messages', authMiddleware, async (req, res) => {
   try {
     const { roomId } = req.params;
