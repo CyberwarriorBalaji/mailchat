@@ -1,6 +1,7 @@
 // ============================================================
 // CloakBox (MailChat) Complete Frontend (public/app.js)
 // Safe JSON.parse + 401-Only Logout + Socket/REST Hybrid Messaging
+// Schema-Safe Timestamps (supports created_at, timestamp, or fallback)
 // ============================================================
 
 // --- 1. SAFE LOCALSTORAGE JSON PARSER ---
@@ -800,8 +801,12 @@ function appendMessageToUI(msg, autoScroll = true) {
       ? `<div class="msg-text">${tagHtml}${escapeHtml(msg.content)}</div>`
       : '';
 
-  const timeStr = msg.timestamp
-    ? new Date(Number(msg.timestamp)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const rawTime = msg.created_at || msg.timestamp;
+  const timeStr = rawTime
+    ? new Date(isNaN(Number(rawTime)) ? rawTime : Number(rawTime)).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit'
+      })
     : '';
 
   bubble.innerHTML = `
@@ -1275,10 +1280,13 @@ function viewStory(storyId) {
   currentViewedStory = story;
 
   document.getElementById('story-viewer-author').textContent = story.user_name || 'User';
-  document.getElementById('story-viewer-meta').textContent = new Date(Number(story.created_at)).toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit'
-  });
+  const rawStoryTime = story.created_at || story.timestamp;
+  document.getElementById('story-viewer-meta').textContent = rawStoryTime
+    ? new Date(isNaN(Number(rawStoryTime)) ? rawStoryTime : Number(rawStoryTime)).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit'
+      })
+    : '';
 
   const delBtn = document.getElementById('btn-delete-story');
   if (delBtn) {
@@ -1487,7 +1495,7 @@ function renderAvatarHtml(avatarUrl, name) {
 
 function formatLastSeen(ts) {
   if (!ts) return 'Offline';
-  const date = new Date(Number(ts));
+  const date = new Date(isNaN(Number(ts)) ? ts : Number(ts));
   if (Number.isNaN(date.getTime())) return 'Offline';
   return `Last seen ${date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 }
